@@ -1,0 +1,30 @@
+# Python / uv / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime data, SQLite databases, encryption keys & locks (NEVER commit!)
+data/
+radar/data/
+*.db
+*.db-wal
+*.db-shm
+.master.key
+.radar.lock
+*.log
+
+# Local deployment secrets & environment-specific proxy configs
+deploy/.env
+deploy/Caddyfile
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

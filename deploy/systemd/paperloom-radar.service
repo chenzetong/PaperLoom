@@ -1,0 +1,14 @@
+[Unit]
+Description=PaperLoom Radar Server
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/paperloom/radar
+Environment=PAPERLOOM_DATA=%h/paperloom/data
+Environment=TZ=Asia/Shanghai
+ExecStart=%h/paperloom/radar/.venv/bin/python run.py
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

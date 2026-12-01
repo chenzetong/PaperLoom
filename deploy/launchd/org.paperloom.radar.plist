@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.paperloom.radar</string>
+  <key>WorkingDirectory</key><string>/Users/YOU/paperloom/radar</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PAPERLOOM_DATA</key><string>/Users/YOU/paperloom/data</string>
+    <key>TZ</key><string>Asia/Shanghai</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOU/paperloom/radar/.venv/bin/python</string>
+    <string>run.py</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>

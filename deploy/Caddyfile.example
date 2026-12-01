@@ -1,0 +1,33 @@
+# Dedicated origins (no /radar subpath stripping).
+# Usage:
+#   cp Caddyfile.example Caddyfile
+#   # Replace example.com with your domains, and in .env set:
+#   #   RADAR_PUBLIC_ORIGIN=https://feed.example.com
+#   #   ALLOWED_ORIGINS=https://feed.example.com
+#   #   ACADEMATE_WEB_ORIGIN=https://read.example.com
+#   #   ACADEMATE_PUBLIC_API_ORIGIN=https://api.example.com
+#   #   ACADEMATE_HTTPS_ANY_HOST=false
+#   docker compose --profile caddy up -d --build
+
+feed.example.com {
+    reverse_proxy radar:8765 {
+        flush_interval -1
+    }
+}
+
+read.example.com {
+    reverse_proxy https://academate:8443 {
+        transport http {
+            tls_trusted_ca_certs /academate-data/https/caddy/pki/authorities/local/root.crt
+        }
+    }
+}
+
+api.example.com {
+    reverse_proxy https://academate:9443 {
+        flush_interval -1
+        transport http {
+            tls_trusted_ca_certs /academate-data/https/caddy/pki/authorities/local/root.crt
+        }
+    }
+}

@@ -1,0 +1,109 @@
+# Hardware-agnostic Docker Compose orchestration for PaperLoom (Radar + AcadeMate).
+# Optional profiles:
+#   --profile caddy   : reverse proxy with ACME / TLS termination for public/LAN hosts
+#                       (copy Caddyfile.example -> Caddyfile first, and set ACADEMATE_HTTPS_ANY_HOST=false)
+#   --profile push    : self-hosted ntfy notification broker
+name: paperloom
+
+services:
+  academate:
+    image: ${ACADEMATE_IMAGE:-academatepaper/server:local}
+    container_name: paperloom-academate
+    restart: unless-stopped
+    stop_grace_period: 45s
+    ports:
+      - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_WEB_PORT:-8443}:${ACADEMATE_WEB_PORT:-8443}"
+      - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_API_PORT:-9443}:${ACADEMATE_API_PORT:-9443}"
+    environment:
+      WEB_PUBLIC_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://127.0.0.1:8443}"
+      SERVER_HTTPS_API_ORIGIN: "${ACADEMATE_PUBLIC_API_ORIGIN:-https://127.0.0.1:9443}"
+      SERVER_HTTPS_WEB_ALIASES: "https://academate:${ACADEMATE_WEB_PORT:-8443}"
+      SERVER_HTTPS_API_ALIASES: "https://academate:${ACADEMATE_API_PORT:-9443}"
+      # Keep true for direct distinct-port access (8443/9443); set false when behind outer Caddy on shared port 443.
+      SERVER_HTTPS_ANY_HOST: "${ACADEMATE_HTTPS_ANY_HOST:-true}"
+    volumes:
+      - academate-data:/data
+    networks:
+      - paperloom-net
+
+  radar:
+    build:
+      context: ../radar
+      dockerfile: ../deploy/radar.Dockerfile
+    container_name: paperloom-radar
+    restart: unless-stopped
+    stop_grace_period: 35s
+    depends_on:
+      - academate
+    ports:
+      - "${RADAR_BIND_HOST:-127.0.0.1}:${RADAR_PORT:-8765}:${RADAR_PORT:-8765}"
+    environment:
+      PAPERLOOM_DATA: /data
+      RADAR_HOST: "${RADAR_CONTAINER_HOST:-0.0.0.0}"
+      RADAR_PORT: "${RADAR_PORT:-8765}"
+      RADAR_PUBLIC_ORIGIN: "${RADAR_PUBLIC_ORIGIN:-}"
+      ALLOWED_ORIGINS: "${ALLOWED_ORIGINS:-}"
+      TRUST_PROXY: "${TRUST_PROXY:-true}"
+      AUTH_MODE: "${AUTH_MODE:-authenticated}"
+      RADAR_PASSWORD_HASH: "${RADAR_PASSWORD_HASH:?Set RADAR_PASSWORD_HASH in .env (see .env.example)}"
+      PAPERLOOM_MASTER_KEY: "${PAPERLOOM_MASTER_KEY:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      ACADEMATE_API_ORIGIN: "https://academate:${ACADEMATE_API_PORT:-9443}"
+      ACADEMATE_WEB_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://127.0.0.1:8443}"
+      ACADEMATE_CA_BUNDLE: "/academate-data/https/caddy/pki/authorities/local/root.crt"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      NO_PROXY: "academate,ntfy,localhost,127.0.0.1,::1"
+      no_proxy: "academate,ntfy,localhost,127.0.0.1,::1"
+    volumes:
+      - radar-data:/data
+      - academate-data:/academate-data:ro
+    networks:
+      - paperloom-net
+
+  caddy:
+    image: caddy:2.11-alpine
+    container_name: paperloom-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      - radar
+      - academate
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - academate-data:/academate-data:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - paperloom-net
+
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: paperloom-ntfy
+    profiles: ["push"]
+    restart: unless-stopped
+    command: ["serve"]
+    ports:
+      - "${NTFY_BIND_HOST:-127.0.0.1}:${NTFY_PORT:-8090}:80"
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      NTFY_BASE_URL: "${NTFY_BASE_URL:-http://127.0.0.1:8090}"
+      NTFY_UPSTREAM_BASE_URL: "${NTFY_UPSTREAM_BASE_URL:-}"
+    volumes:
+      - ntfy-cache:/var/cache/ntfy
+    networks:
+      - paperloom-net
+
+volumes:
+  academate-data:
+  radar-data:
+  caddy-data:
+  caddy-config:
+  ntfy-cache:
+
+networks:
+  paperloom-net:
+    driver: bridge
