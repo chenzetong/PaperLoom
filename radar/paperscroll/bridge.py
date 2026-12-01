@@ -246,9 +246,9 @@ def _mark_reauth_required(state: dict, reason_code: str, detail: str = "") -> No
         title="AcadeMate 会话需要重新绑定",
         public_summary=(
             "AcadeMate 令牌刷新状态不确定或已失效，为防止会话族被吊销已停止自动重试，"
-            "请前往 Radar 设置页重新绑定 AcadeMate。"
+            "请前往 PaperLoom 设置页重新绑定 AcadeMate。"
         ),
-        action_url="/#settings",
+        action_url="/settings",
     )
     raise BridgeAuthError(reason_code, detail or reason_code)
 
@@ -527,8 +527,8 @@ def check_session_expiry_alert() -> None:
             tier="SYSTEM",
             reason_kind="auth_expiring",
             title=f"AcadeMate 会话将在 {days_left} 天内到期",
-            public_summary="AcadeMate 30 天设备会话即将到期，请前往 Radar 设置页重新绑定以免中断同步。",
-            action_url="/#settings",
+            public_summary="AcadeMate 30 天设备会话即将到期，请前往 PaperLoom 设置页重新绑定以免中断同步。",
+            action_url="/settings",
         )
 
 
@@ -920,6 +920,7 @@ def _execute_import_operation(
         "arxiv_version": item.get("arxiv_version"),
         "job_ids": job_ids,
         "reader_url": reader_url(item["paper_id"], cfg),
+        "app_reader_url": f"/read/{item['paper_id']}",
         "reconcile": reconciled,
     }
 
@@ -1010,6 +1011,7 @@ def send_to_academate(
                 "arxiv_id": bare_id,
                 "arxiv_version": existing_link["arxiv_version"],
                 "reader_url": reader_url(existing_link["academate_paper_id"], cfg),
+                "app_reader_url": f"/read/{existing_link['academate_paper_id']}",
                 "reconcile": reconciled,
             }
         # Item is NOT in target_lib (deleted or user requested a different target library): fall through to import
@@ -2218,7 +2220,7 @@ def check_version_updates() -> list[dict]:
                         f"arXiv:{res['arxiv_id']} 已从 {res['current_version']} 更新至 {res['latest_version']}。"
                         "可在 AcadeMate 导入新版，并在新版就绪后通过批注迁移接口复制 SOURCE 标注。"
                     ),
-                    action_url=reader_url(res["academate_paper_id"], cfg) or f"/p/{res['arxiv_id']}",
+                    action_url=f"/read/{res['academate_paper_id']}",
                 )
     return updates
 
@@ -2342,6 +2344,7 @@ def links_for_arxiv_ids(arxiv_ids: list[str]) -> dict[str, dict]:
             "map_ready": bool(r["map_ready"]),
             "prewarm_authorized": bool(r["prewarm_authorized"]),
             "reader_url": reader_url(r["academate_paper_id"], cfg),
+            "app_reader_url": f"/read/{r['academate_paper_id']}",
         }
     return out
 

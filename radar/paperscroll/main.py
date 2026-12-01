@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import arxiv, bridge, config, db, embed, figures, jobs, notify, rank, security
+from . import arxiv, bridge, config, db, embed, figures, jobs, notify, rank, reader, security
 from .embed import INDEX
 
 log = logging.getLogger("paperscroll")
@@ -122,6 +122,48 @@ class EventIn(BaseModel):
     kind: str
     dwell: float | None = None
     text: str | None = None
+
+
+class ReaderImportIn(BaseModel):
+    source: str = Field(min_length=1, max_length=500)
+    force: bool = False
+
+
+class ReaderAnnotationCreateIn(BaseModel):
+    block_id: str | None = None
+    annotation_type: str = Field(default="ANNOTATION")
+    target: str = Field(default="BLOCK")
+    body: str = Field(default="", max_length=4000)
+    is_highlighted: bool | None = None
+    selector: dict | None = None
+    target_translation_id: str | None = None
+    initial_comment: str | None = Field(default=None, max_length=4000)
+    initial_question: str | None = Field(default=None, max_length=4000)
+
+
+class ReaderCommentIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+    paper_id: str | None = None
+
+
+class ReaderQuestionIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+    paper_id: str | None = None
+
+
+class ReaderFollowupIn(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+
+
+class ReaderPreferencesIn(BaseModel):
+    is_favorite: bool | None = None
+    is_pinned: bool | None = None
+
+
+class ReaderStateIn(BaseModel):
+    block_id: str | None = None
+    progress: float = Field(ge=0.0, le=1.0)
+    revision: int | None = None
 
 
 def create_app(*, enable_background: bool = True) -> FastAPI:
@@ -555,6 +597,117 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
         except bridge.BridgeError as ex:
             raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
 
+    # ------------------------------------------------------------------ Unified Deep Read BFF
+
+    def _call_reader(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except bridge.BridgeError as ex:
+            raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
+
+    @application.get("/api/reader/desk")
+    def reader_desk(limit: int = 80):
+        return _call_reader(reader.reading_desk, limit=limit)
+
+    @application.post("/api/reader/import")
+    def reader_import(payload: ReaderImportIn):
+        return _call_reader(reader.import_and_open, payload.source, force=payload.force)
+
+    @application.get("/api/reader/doc/{target:path}")
+    async def reader_doc(target: str):
+        doc = _call_reader(reader.get_document, target)
+        if doc.get("mode") == "local_preview" and doc.get("local_card") and not doc["local_card"].get("fig"):
+            try:
+                await asyncio.wait_for(figures.ensure([doc["local_card"]["id"]]), 2.5)
+                refreshed = rank.cards_for([doc["local_card"]["id"]])
+                if refreshed:
+                    doc["local_card"] = refreshed[0]
+            except Exception:
+                pass
+        return doc
+
+    @application.get("/api/reader/papers/{paper_id}/blocks")
+    def reader_blocks(paper_id: str, after: str | None = None, limit: int = 100):
+        return _call_reader(reader.get_blocks, paper_id, after=after, limit=limit)
+
+    @application.get("/api/reader/papers/{paper_id}/progress")
+    def reader_progress(paper_id: str):
+        return _call_reader(reader.get_translation_progress, paper_id)
+
+    @application.post("/api/reader/papers/{paper_id}/translations/remaining", status_code=202)
+    def reader_translate_remaining(paper_id: str):
+        return _call_reader(reader.translate_remaining, paper_id)
+
+    @application.get("/api/reader/papers/{paper_id}/annotations")
+    def reader_annotations(paper_id: str):
+        return {"items": _call_reader(reader.get_annotations, paper_id)}
+
+    @application.post("/api/reader/papers/{paper_id}/annotations", status_code=201)
+    def reader_create_annotation(paper_id: str, payload: ReaderAnnotationCreateIn):
+        return _call_reader(reader.create_annotation, paper_id, payload.model_dump())
+
+    @application.post("/api/reader/annotations/{annotation_id}/comments", status_code=201)
+    def reader_add_comment(annotation_id: str, payload: ReaderCommentIn):
+        return _call_reader(reader.add_comment, annotation_id, payload.body, paper_id=payload.paper_id)
+
+    @application.post("/api/reader/annotations/{annotation_id}/questions", status_code=202)
+    def reader_add_question(annotation_id: str, payload: ReaderQuestionIn):
+        return _call_reader(reader.add_question, annotation_id, payload.body, paper_id=payload.paper_id)
+
+    @application.delete("/api/reader/annotations/{annotation_id}", status_code=204)
+    def reader_delete_annotation(annotation_id: str, paper_id: str | None = None):
+        _call_reader(reader.delete_annotation, annotation_id, paper_id=paper_id)
+        return Response(status_code=204)
+
+    @application.get("/api/reader/papers/{paper_id}/visual-map")
+    def reader_visual_map(paper_id: str):
+        return _call_reader(reader.get_visual_map, paper_id)
+
+    @application.post("/api/reader/papers/{paper_id}/visual-map", status_code=202)
+    def reader_generate_visual_map(paper_id: str):
+        return _call_reader(reader.generate_visual_map, paper_id)
+
+    @application.post("/api/reader/paper-map-questions/{question_id}/answer", status_code=202)
+    def reader_answer_map_question(question_id: str):
+        return _call_reader(reader.answer_map_question, question_id)
+
+    @application.post("/api/reader/paper-map-nodes/{node_id}/follow-ups", status_code=202)
+    def reader_followup_map_node(node_id: str, payload: ReaderFollowupIn):
+        return _call_reader(reader.followup_map_node, node_id, payload.question)
+
+    @application.get("/api/reader/papers/{paper_id}/bibliography")
+    def reader_bibliography(paper_id: str):
+        return _call_reader(reader.get_bibliography, paper_id)
+
+    @application.patch("/api/reader/papers/{paper_id}/preferences")
+    def reader_preferences(paper_id: str, payload: ReaderPreferencesIn):
+        return _call_reader(
+            reader.update_preferences,
+            paper_id,
+            is_favorite=payload.is_favorite,
+            is_pinned=payload.is_pinned,
+        )
+
+    @application.put("/api/reader/papers/{paper_id}/reading-state")
+    def reader_reading_state(paper_id: str, payload: ReaderStateIn):
+        return _call_reader(
+            reader.update_reading_state,
+            paper_id,
+            block_id=payload.block_id,
+            progress=payload.progress,
+            revision=payload.revision,
+        )
+
+    @application.get("/api/reader/papers/{paper_id}/blocks/{block_id}/render-assets/{asset_name}")
+    def reader_render_asset(paper_id: str, block_id: str, asset_name: str):
+        content, media_type, headers = _call_reader(reader.proxy_render_asset, paper_id, block_id, asset_name)
+        return Response(content=content, media_type=media_type, headers=headers)
+
+    @application.get("/api/reader/papers/{paper_id}/assets/{asset_path:path}")
+    def reader_asset(paper_id: str, asset_path: str):
+        content, media_type, headers = _call_reader(reader.proxy_asset, paper_id, asset_path)
+        return Response(content=content, media_type=media_type, headers=headers)
+
     # ------------------------------------------------------------------ digest & notifications
 
     @application.get("/api/digest/inbox")
@@ -786,9 +939,19 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
             headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
         )
 
+    def _serve_spa():
+        return FileResponse(config.WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
     @application.get("/")
     def index():
-        return FileResponse(config.WEB / "index.html", headers={"Cache-Control": "no-cache"})
+        return _serve_spa()
+
+    @application.get("/read")
+    @application.get("/read/{target:path}")
+    @application.get("/library")
+    @application.get("/settings")
+    def spa_routes(target: str | None = None):
+        return _serve_spa()
 
     application.mount("/", StaticFiles(directory=config.WEB), name="web")
 

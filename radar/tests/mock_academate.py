@@ -47,6 +47,11 @@ class MockAcadeMateServer:
         self.reading_states: dict[str, dict] = {}
         self.bibliographies: dict[str, list[dict]] = {}
         self.maps: dict[str, dict] = {}
+        self.outlines: dict[str, list[dict]] = {}
+        self.blocks: dict[str, list[dict]] = {}
+        self.translation_progress: dict[str, dict] = {}
+        self.assets: dict[tuple[str, str], tuple[bytes, str]] = {}
+        self.render_assets: dict[tuple[str, str, str], tuple[bytes, str]] = {}
         self.jobs: dict[str, dict] = {}
         self.import_receipts: dict[tuple[str, str], dict] = {}
         self.latest_arxiv_versions: dict[str, str] = {}
@@ -397,6 +402,185 @@ class MockAcadeMateServer:
                 return httpx.Response(200, json={"configured": self.map_configured, "paper_map": self.maps.get(pid)})
             if sub == "annotation-migrations":
                 return httpx.Response(200, json={"candidates": [], "sections": []})
+            if sub == "outline":
+                return httpx.Response(200, json=self.outlines.get(pid, []))
+            if sub == "progress":
+                prog = self.translation_progress.get(
+                    pid,
+                    {"configured": True, "eligible": 2, "missing": 0, "pending": 0, "running": 0, "succeeded": 2, "failed": 0},
+                )
+                return httpx.Response(200, json=prog)
+            if sub == "blocks" and len(parts) == 6:
+                all_b = self.blocks.get(pid, [])
+                after = (qs.get("after") or [None])[0]
+                limit = int((qs.get("limit") or ["100"])[0])
+                start = 0
+                if after:
+                    for i, blk in enumerate(all_b):
+                        if blk.get("ordinal_path") == after or blk.get("id") == after:
+                            start = i + 1
+                            break
+                chunk = all_b[start : start + limit]
+                nxt = chunk[-1].get("ordinal_path", chunk[-1]["id"]) if (start + limit < len(all_b) and chunk) else None
+                return httpx.Response(200, json={"items": chunk, "next_cursor": nxt})
+            if sub == "assets" and len(parts) >= 7:
+                rel = "/".join(parts[6:])
+                hit = self.assets.get((pid, rel))
+                if not hit:
+                    return httpx.Response(404, json={"code": "ASSET_NOT_FOUND"})
+                return httpx.Response(200, content=hit[0], headers={"Content-Type": hit[1]})
+            if sub == "blocks" and len(parts) == 9 and parts[7] == "render-assets":
+                bid, name = parts[6], parts[8]
+                hit = self.render_assets.get((pid, bid, name))
+                if not hit:
+                    return httpx.Response(404, json={"code": "RENDER_ASSET_NOT_FOUND"})
+                return httpx.Response(200, content=hit[0], headers={"Content-Type": hit[1]})
+
+        if method == "PATCH" and path.startswith("/api/v2/papers/") and path.endswith("/preferences"):
+            pid = path.split("/")[4]
+            if pid not in self.papers:
+                return httpx.Response(404, json={"code": "NOT_FOUND"})
+            body = json.loads(req.content or b"{}")
+            if "is_favorite" in body:
+                self.papers[pid]["is_favorite"] = bool(body["is_favorite"])
+                for it in self.items.values():
+                    if it["paper_id"] == pid:
+                        it["is_favorite"] = bool(body["is_favorite"])
+            if "is_pinned" in body:
+                self.papers[pid]["is_pinned"] = bool(body["is_pinned"])
+            return httpx.Response(200, json=self.papers[pid])
+
+        if method == "POST" and path == "/api/v2/annotations":
+            body = json.loads(req.content or b"{}")
+            pid = body.get("paper_id") or ""
+            if pid not in self.papers:
+                return httpx.Response(404, json={"code": "PAPER_NOT_FOUND"})
+            aid = "ann-" + secrets.token_hex(6)
+            now = self._iso()
+            comments = []
+            if body.get("initial_comment"):
+                comments.append(
+                    {
+                        "id": "cmt-" + secrets.token_hex(4),
+                        "annotation_id": aid,
+                        "body": body["initial_comment"],
+                        "revision": 1,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
+                )
+            ann = {
+                "id": aid,
+                "paper_id": pid,
+                "block_id": body.get("block_id"),
+                "parent_annotation_id": None,
+                "anchor_annotation_id": None,
+                "annotation_type": body.get("annotation_type", "ANNOTATION"),
+                "target": body.get("target", "BLOCK"),
+                "body": body.get("body", ""),
+                "is_highlighted": bool(body.get("is_highlighted")),
+                "creator_type": "USER",
+                "selector": body.get("selector"),
+                "revision": 1,
+                "qa_status": "COMPLETED" if body.get("annotation_type") == "AI_QUESTION" else None,
+                "created_at": now,
+                "updated_at": now,
+                "comments": comments,
+            }
+            self.annotations.setdefault(pid, []).append(ann)
+            question = None
+            if body.get("initial_question"):
+                qid = "annq-" + secrets.token_hex(5)
+                question = {
+                    "id": qid,
+                    "paper_id": pid,
+                    "block_id": body.get("block_id"),
+                    "parent_annotation_id": None,
+                    "anchor_annotation_id": aid,
+                    "annotation_type": "AI_QUESTION",
+                    "target": body.get("target", "BLOCK"),
+                    "body": body["initial_question"],
+                    "is_highlighted": False,
+                    "creator_type": "USER",
+                    "selector": None,
+                    "revision": 1,
+                    "qa_status": "COMPLETED",
+                    "created_at": now,
+                    "updated_at": now,
+                    "comments": [],
+                }
+                self.annotations[pid].append(question)
+            return httpx.Response(201, json={"annotation": ann, "task_id": None, "question": question})
+
+        if method == "POST" and path.startswith("/api/v2/annotations/") and path.endswith("/comments"):
+            aid = path.split("/")[4]
+            body = json.loads(req.content or b"{}")
+            now = self._iso()
+            for anns in self.annotations.values():
+                for a in anns:
+                    if a["id"] == aid:
+                        cmt = {
+                            "id": "cmt-" + secrets.token_hex(4),
+                            "annotation_id": aid,
+                            "body": body["body"],
+                            "revision": 1,
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                        a.setdefault("comments", []).append(cmt)
+                        a["revision"] = int(a.get("revision") or 1) + 1
+                        return httpx.Response(201, json=cmt)
+            return httpx.Response(404, json={"code": "ANNOTATION_NOT_FOUND"})
+
+        if method == "POST" and path.startswith("/api/v2/annotations/") and path.endswith("/questions"):
+            aid = path.split("/")[4]
+            body = json.loads(req.content or b"{}")
+            now = self._iso()
+            for pid, anns in self.annotations.items():
+                for a in anns:
+                    if a["id"] == aid:
+                        q = {
+                            "id": "annq-" + secrets.token_hex(5),
+                            "paper_id": pid,
+                            "block_id": a.get("block_id"),
+                            "parent_annotation_id": None,
+                            "anchor_annotation_id": aid,
+                            "annotation_type": "AI_QUESTION",
+                            "target": a.get("target", "BLOCK"),
+                            "body": body["body"],
+                            "is_highlighted": False,
+                            "creator_type": "USER",
+                            "selector": None,
+                            "revision": 1,
+                            "qa_status": "QUEUED",
+                            "created_at": now,
+                            "updated_at": now,
+                            "comments": [],
+                        }
+                        anns.append(q)
+                        return httpx.Response(202, json={"question": q, "task_id": "tqa-1"})
+            return httpx.Response(404, json={"code": "ANNOTATION_NOT_FOUND"})
+
+        if method == "DELETE" and path.startswith("/api/v2/annotations/"):
+            aid = path.split("/")[4]
+            for pid, anns in self.annotations.items():
+                kept = [a for a in anns if a["id"] != aid]
+                if len(kept) != len(anns):
+                    self.annotations[pid] = kept
+                    return httpx.Response(204)
+            return httpx.Response(404, json={"code": "ANNOTATION_NOT_FOUND"})
+
+        if method == "POST" and path.startswith("/api/v2/paper-map-questions/") and path.endswith("/answer"):
+            qid = path.split("/")[4]
+            return httpx.Response(202, json={"map_id": "map-1", "question_id": qid, "task_id": "tmq-1", "generation": 1, "status": "QUEUED"})
+
+        if method == "POST" and path.startswith("/api/v2/paper-map-nodes/") and path.endswith("/follow-ups"):
+            nid = path.split("/")[4]
+            body = json.loads(req.content or b"{}")
+            return httpx.Response(
+                202,
+                json={"map_id": "map-1", "question_id": f"fq-{nid}", "question": body.get("question"), "task_id": "tmf-1", "status": "QUEUED"},
+            )
 
         if method == "POST" and path.startswith("/api/v2/papers/") and path.endswith("/annotation-migrations"):
             pid = path.split("/")[4]

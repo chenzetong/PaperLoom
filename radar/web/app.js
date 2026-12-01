@@ -1,4 +1,5 @@
-/* PaperLoom front end: iOS Safari PWA + macOS browser. No build step. */
+/* PaperLoom unified front end: Discover Home + Deep Read Workbench + Library + Settings.
+ * Designed as one cohesive archival journal for macOS browsers & iOS Safari PWA. Zero build step. */
 (() => {
   "use strict";
   const $ = (s, el = document) => el.querySelector(s);
@@ -17,8 +18,8 @@
       const r = await fetch(path, {
         method: opts.method || "GET",
         credentials: "same-origin",
-        headers: opts.body ? { "Content-Type": "application/json" } : {},
-        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        headers: opts.body !== undefined ? { "Content-Type": "application/json" } : {},
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
         signal: ctl.signal,
       });
       if (r.status === 401 && path !== "/api/auth/login") {
@@ -27,7 +28,7 @@
       }
       if (!r.ok) {
         let detail = `HTTP ${r.status}`;
-        try { const j = await r.json(); detail = j.detail?.code || j.detail || j.error || detail; } catch {}
+        try { const j = await r.json(); detail = j.detail?.code || j.detail?.message || j.detail || j.error || detail; } catch {}
         const err = new Error(detail);
         err.status = r.status;
         throw err;
@@ -37,16 +38,22 @@
     } finally { clearTimeout(t); }
   }
 
-  function toast(msg, ms = 2200) {
+  function toast(msg, ms = 2300) {
     const el = $("#toast");
     el.textContent = msg; el.classList.remove("hidden");
     el.style.animation = "none"; void el.offsetWidth; el.style.animation = "";
     clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.add("hidden"), ms);
   }
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const openUrl = (u) => { if (u) window.open(u, "_blank", "noopener"); };
 
   // ---------------------------------------------------------------- theme + reading settings
   const reading = { density: ls.get("density", "std"), font: ls.get("font", 16), theme: ls.get("theme", "auto") };
+  function effectiveDark() {
+    if (reading.theme === "night") return true;
+    if (reading.theme === "paper") return false;
+    return matchMedia("(prefers-color-scheme: dark)").matches;
+  }
   function applyReading() {
     const root = document.documentElement;
     root.style.setProperty("--fs", reading.font + "px");
@@ -55,7 +62,19 @@
     $$("#s-density button").forEach((b) => b.classList.toggle("on", b.dataset.v === reading.density));
     $$("#s-theme button").forEach((b) => b.classList.toggle("on", b.dataset.v === reading.theme));
     $("#s-font").value = reading.font;
+    const tb = $("#btn-theme-quick");
+    if (tb) {
+      tb.innerHTML = effectiveDark()
+        ? '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
+        : '<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+    }
   }
+  $("#btn-theme-quick").addEventListener("click", () => {
+    reading.theme = effectiveDark() ? "paper" : "night";
+    ls.set("theme", reading.theme);
+    applyReading();
+    toast(reading.theme === "night" ? "已切换至夜读模式" : "已切换至纸面模式", 1600);
+  });
 
   // ---------------------------------------------------------------- prefs UI
   const PREFS = [
@@ -84,7 +103,6 @@
     hide: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M6 18L18 6"/></svg>',
     share: '<svg viewBox="0 0 24 24"><path d="M12 15V3.5M7.5 8L12 3.5 16.5 8"/><path d="M5 12.5V20h14v-7.5"/></svg>',
     read: '<svg viewBox="0 0 24 24"><path d="M3 5.5c3-1 6-.8 9 1 3-1.8 6-2 9-1V19c-3-1-6-.8-9 1-3-1.8-6-2-9-1z"/><path d="M12 6.5V20"/></svg>',
-    heart: '<svg viewBox="0 0 24 24"><path d="M12 21s-8.2-5-10.1-10.1C.6 7.3 2.9 3.8 6.6 3.8c2.3 0 3.9 1.3 5.4 3.2 1.5-1.9 3.1-3.2 5.4-3.2 3.7 0 6 3.5 4.7 7.1C20.2 16 12 21 12 21z"/></svg>',
   };
 
   // ---------------------------------------------------------------- today's reading counter
@@ -102,10 +120,185 @@
     counter.ids.push(id); ls.set("readcount", counter); renderCount(true);
   }
 
-  // ---------------------------------------------------------------- feed & cards
+  // ---------------------------------------------------------------- app state & router
   const feedEl = $("#feed");
-  const state = { cards: [], loading: false, offline: false, current: null, enterTs: 0, pin: null, serial: ls.get("serial", 0), authMode: "trusted_loopback" };
+  const state = {
+    view: "feed",
+    cards: [],
+    loading: false,
+    current: null,
+    enterTs: 0,
+    pin: null,
+    serial: ls.get("serial", 0),
+    authMode: "trusted_loopback",
+    bridgeBound: false,
+    authed: false,
+  };
 
+  // ---------------------------------------------------------------- sheets & viewer (shared with reader.js)
+  function openSheet(html) { $("#sheet-content").innerHTML = html; $("#sheet").classList.remove("hidden"); }
+  const closeSheet = () => $("#sheet").classList.add("hidden");
+  $(".sheet-backdrop").addEventListener("click", closeSheet);
+
+  const viewer = $("#viewer");
+  function openViewer(src) { if (!src) return; $("img", viewer).src = src; viewer.classList.remove("hidden", "zoom"); }
+  viewer.addEventListener("click", (e) => { if (e.target.tagName === "IMG") viewer.classList.toggle("zoom"); else viewer.classList.add("hidden"); });
+
+  // ---------------------------------------------------------------- offline event queue
+  const pending = ls.get("pending", []);
+  let flushingPending = false;
+  async function sendEvent(id, kind, extra = {}) {
+    const ev = { id, kind, ...extra };
+    try { await api("/api/event", { method: "POST", body: ev, timeout: 8000 }); }
+    catch { pending.push(ev); ls.set("pending", pending.slice(-200)); }
+  }
+  async function flushPending() {
+    if (flushingPending || !pending.length) return;
+    flushingPending = true;
+    try {
+      while (pending.length) {
+        const ev = pending[0];
+        try {
+          await api("/api/event", { method: "POST", body: ev, timeout: 8000 });
+          pending.shift();
+          ls.set("pending", pending);
+        } catch (e) {
+          if (e && e.status === 401) break;
+          break;
+        }
+      }
+    } finally { flushingPending = false; }
+  }
+  window.addEventListener("online", () => { flushPending(); });
+
+  // ---------------------------------------------------------------- resume strip (Discover -> Deep Read bridge)
+  async function refreshResumeStrip() {
+    try {
+      const data = await api("/api/reader/desk?limit=6", { timeout: 12000 });
+      state.bridgeBound = !!(data.bridge && data.bridge.bound);
+      const count = (data.items || []).length;
+      const badge = $("#nav-reader-count");
+      if (badge) {
+        badge.textContent = String(count);
+        badge.classList.toggle("hidden", count === 0);
+      }
+      const strip = $("#resume-strip");
+      if (!strip) return;
+      if (data.items && data.items.length) {
+        const top = data.items[0];
+        const pct = top.progress_observed && top.progress != null ? `${Math.round(top.progress * 100)}%` : (top.ready ? "可精读" : "预热中");
+        strip.innerHTML = `
+          <button class="resume-main" data-open-read="${esc(top.academate_paper_id)}">
+            <span class="resume-tag">继续精读</span>
+            <span class="resume-title" lang="en">${esc(top.title)}</span>
+            <span class="resume-meta">${esc(pct)}</span>
+          </button>
+          <button class="resume-desk-btn" data-open-desk="1">全部精读 (${count}) →</button>`;
+        strip.classList.remove("hidden");
+        $("[data-open-read]", strip)?.addEventListener("click", (e) => {
+          navigate("/read/" + encodeURIComponent(e.currentTarget.dataset.openRead), { from: "feed" });
+        });
+        $("[data-open-desk]", strip)?.addEventListener("click", () => navigate("/read"));
+      } else {
+        strip.innerHTML = `
+          <button class="resume-main" data-open-desk="1">
+            <span class="resume-tag">精读工作台</span>
+            <span class="resume-title">双语对照 · 论文理解图 · 划线批注与 AI 问答</span>
+          </button>
+          <button class="resume-desk-btn" data-open-desk="1">进入精读 →</button>`;
+        strip.classList.remove("hidden");
+        $$("[data-open-desk]", strip).forEach((b) => b.addEventListener("click", () => navigate("/read")));
+      }
+      if (state.view === "feed") requestAnimationFrame(refitAll);
+    } catch { /* non-fatal */ }
+  }
+
+  // Instantiate unified Deep Read module
+  const readerUI = window.createPaperLoomReader({
+    api,
+    toast,
+    esc,
+    openViewer,
+    openSheet,
+    closeSheet,
+    navigate,
+    sendEvent,
+    refreshResumeStrip,
+    openUrl,
+  });
+
+  function parseRoute(pathname, search, hash) {
+    const p = (pathname || "/").replace(/\/+$/, "") || "/";
+    if (hash === "#settings" || p === "/settings") return { view: "settings" };
+    if (p === "/library") return { view: "library" };
+    if (p === "/read") return { view: "reader", target: null };
+    if (p.startsWith("/read/")) return { view: "reader", target: decodeURIComponent(p.slice(6)) };
+    const pin = new URLSearchParams(search || "").get("p");
+    return { view: "feed", pin };
+  }
+
+  function applyRoute(route, opts = {}) {
+    const prevView = state.view;
+    if (prevView === "feed" && route.view !== "feed") leaveCurrent();
+    if (prevView === "reader" && route.view !== "reader") readerUI.leave();
+
+    state.view = route.view;
+    $$(".view").forEach((x) => x.classList.toggle("active", x.id === "view-" + route.view));
+    $$("[data-nav]").forEach((b) => b.classList.toggle("on", b.dataset.nav === route.view));
+    $("#btn-refresh").classList.toggle("hidden", route.view !== "feed");
+    closeSheet();
+
+    if (route.view === "feed") {
+      document.title = "PaperLoom · 发现与精读";
+      if (route.pin) {
+        state.pin = route.pin;
+        if (state.authed) refreshFeed();
+      } else if (state.authed && !state.cards.length) {
+        loadMore();
+      } else {
+        requestAnimationFrame(refitAll);
+      }
+    } else if (route.view === "reader") {
+      if (route.target) {
+        readerUI.openPaper(route.target, { from: opts.from || (prevView === "feed" ? "feed" : "desk") });
+      } else {
+        document.title = "PaperLoom · 精读工作台";
+        readerUI.openDesk();
+      }
+    } else if (route.view === "library") {
+      document.title = "PaperLoom · 书房";
+      loadLibrary();
+    } else if (route.view === "settings") {
+      document.title = "PaperLoom · 设置";
+      loadSettings();
+    }
+  }
+
+  function navigate(path, opts = {}) {
+    const url = new URL(path, location.origin);
+    const full = url.pathname + url.search + url.hash;
+    if (full !== location.pathname + location.search + location.hash) {
+      if (opts.replace) history.replaceState({ from: opts.from || null }, "", full);
+      else history.pushState({ from: opts.from || null }, "", full);
+    }
+    applyRoute(parseRoute(url.pathname, url.search, url.hash), opts);
+  }
+
+  window.addEventListener("popstate", (e) => {
+    if (!state.authed) return;
+    applyRoute(parseRoute(location.pathname, location.search, location.hash), { from: e.state?.from || null });
+  });
+
+  $("#brand-home").addEventListener("click", (e) => {
+    e.preventDefault();
+    navigate("/");
+  });
+  $$("[data-nav]").forEach((b) => b.addEventListener("click", () => {
+    const map = { feed: "/", reader: "/read", library: "/library", settings: "/settings" };
+    navigate(map[b.dataset.nav] || "/");
+  }));
+
+  // ---------------------------------------------------------------- hyphenation & card HTML
   let hyph = (s) => s;
   try { if (window.createHyphenator && window.hyphenationPatternsEnUs) hyph = window.createHyphenator(window.hyphenationPatternsEnUs, { hyphenChar: "\u00AD", minWordLength: 6 }); } catch {}
   const hi = (s) => esc(hyph(s || "")).replace(/(?:(?:&gt;|[+~≈])?\d+(?:\.\d+)?\s?(?:%|×|x\b|-fold|\s?pp\b|\s?(?:percentage )?points\b))|\bstate-of-the-art\b|\bSOTA\b/gi, (m) => `<b class="num">${m}</b>`);
@@ -135,10 +328,7 @@
     const ready = ["READING_READY", "SEMANTIC_READY", "KNOWLEDGE_READY"].includes(a.processing_stage);
     const label = a.map_ready ? "精读+理解图就绪" : ready ? "可精读" : "编译预热中";
     const extra = a.user_ann_count ? ` · ${a.user_ann_count}批注` : "";
-    if (a.reader_url) {
-      return `<button class="am-pill ${ready ? "ready" : ""}" data-u="${esc(a.reader_url)}">AcadeMate: ${label}${extra} ↗</button>`;
-    }
-    return `<span class="am-pill ${ready ? "ready" : ""}">AcadeMate: ${label}${extra}</span>`;
+    return `<button class="am-pill ${ready ? "ready" : ""}" data-act="deep">精读：${label}${extra} →</button>`;
   }
   function factsHTML(c) {
     const g = c.glance || {}, f = [];
@@ -198,7 +388,7 @@
       <div class="actions">
         <button data-act="like" class="like ${c.liked ? "on" : ""}" aria-label="喜欢">${IC.like}<span>喜欢</span></button>
         <button data-act="save" class="save ${c.saved ? "on" : ""}" aria-label="收藏">${IC.save}<span>收藏</span></button>
-        <button data-act="deep" class="deep ${c.academate ? "on" : ""}" aria-label="送去精读">${IC.deep}<span>${c.academate ? "去精读" : "送精读"}</span></button>
+        <button data-act="deep" class="deep ${c.academate ? "on" : ""}" aria-label="进入精读">${IC.deep}<span>${c.academate ? "进精读" : "精读"}</span></button>
         <button data-act="note" class="note ${c.note ? "on" : ""}" aria-label="笔记">${IC.note}<span>笔记</span></button>
         <button data-act="detail" aria-label="摘要">${IC.read}<span>摘要</span></button>
         <button data-act="share" aria-label="分享">${IC.share}<span>分享</span></button>
@@ -219,7 +409,7 @@
   const fitQueue = new Set();
   feedEl.addEventListener("scroll", () => {
     scrolling = true; clearTimeout(scrollT);
-    scrollT = setTimeout(() => { scrolling = false; const q = [...fitQueue]; fitQueue.clear(); q.forEach(fitCard); }, 220);
+    scrollT = setTimeout(() => { scrolling = false; const q = [...fitQueue]; fitQueue.clear(); q.forEach(fitCard); }, 200);
   }, { passive: true });
   function fits(body) {
     const last = body.lastElementChild;
@@ -294,7 +484,6 @@
     ls.set("serial", state.serial);
     feedEl.appendChild(frag);
     requestAnimationFrame(refitAll);
-    if (!state.offline) ls.set("cache", state.cards.slice(-40));
     const first = $(".card", feedEl);
     if (first && state.cards.length <= cards.length) first.classList.add("in");
   }
@@ -360,42 +549,44 @@
   }
   document.addEventListener("visibilitychange", () => { if (document.hidden) leaveCurrent(); else if (state.current == null) state.enterTs = Date.now(); });
 
-  const pending = ls.get("pending", []);
-  let flushingPending = false;
-  async function sendEvent(id, kind, extra = {}) {
-    const ev = { id, kind, ...extra };
-    try { await api("/api/event", { method: "POST", body: ev, timeout: 8000 }); }
-    catch { pending.push(ev); ls.set("pending", pending.slice(-200)); }
-  }
-
-  async function flushPending() {
-    if (flushingPending || !pending.length) return;
-    flushingPending = true;
-    try {
-      while (pending.length) {
-        const ev = pending[0];
-        try {
-          await api("/api/event", { method: "POST", body: ev, timeout: 8000 });
-          pending.shift();
-          ls.set("pending", pending);
-        } catch (e) {
-          if (e && e.status === 401) break;
-          break;
-        }
-      }
-    } finally {
-      flushingPending = false;
+  // Pull-to-refresh on mobile touch
+  let ptrStartY = 0, ptrPull = 0;
+  const ptrEl = $("#ptr");
+  feedEl.addEventListener("touchstart", (e) => {
+    if (feedEl.scrollTop <= 0 && e.touches.length === 1) ptrStartY = e.touches[0].clientY;
+    else ptrStartY = 0;
+  }, { passive: true });
+  feedEl.addEventListener("touchmove", (e) => {
+    if (!ptrStartY) return;
+    const dy = e.touches[0].clientY - ptrStartY;
+    if (dy > 12 && feedEl.scrollTop <= 0) {
+      ptrPull = Math.min(84, dy * 0.5);
+      ptrEl.style.opacity = String(Math.min(1, ptrPull / 54));
+      ptrEl.style.transform = `translate(-50%, ${ptrPull - 52}px)`;
+      ptrEl.classList.toggle("ready", ptrPull >= 54);
     }
-  }
-  window.addEventListener("online", () => { flushPending(); });
+  }, { passive: true });
+  feedEl.addEventListener("touchend", () => {
+    if (!ptrStartY) return;
+    const trigger = ptrPull >= 54;
+    ptrStartY = 0; ptrPull = 0;
+    ptrEl.style.opacity = "0";
+    ptrEl.style.transform = "translate(-50%, -60px)";
+    ptrEl.classList.remove("ready");
+    if (trigger) refreshFeed();
+  });
 
-  // ---------------------------------------------------------------- Send to AcadeMate (explicit pre-warming)
-  async function sendDeepRead(c, btn, cardEl, force = false, readd = false) {
-    if (c.academate && c.academate.reader_url && !force && !readd) {
-      openUrl(c.academate.reader_url);
+  // ---------------------------------------------------------------- Unified Deep Read Entry (inside PaperLoom!)
+  async function openDeepRead(c, cardEl = null, force = false, readd = false) {
+    if (c.academate && c.academate.academate_paper_id && !force && !readd) {
+      navigate("/read/" + encodeURIComponent(c.academate.academate_paper_id), { from: state.view });
       return;
     }
-    toast(readd ? "正在重新同步 / 补入库至 AcadeMate…" : "正在送往 AcadeMate 并预热…", 2600);
+    if (!state.bridgeBound && !readd) {
+      navigate("/read/" + encodeURIComponent(c.id), { from: state.view });
+      return;
+    }
+    toast(readd ? "正在重新入库并预热精读包…" : "正在导入并预热精读包…", 2600);
     try {
       const r = await api(`/api/bridge/send/${encodeURIComponent(c.id)}`, {
         method: "POST",
@@ -408,23 +599,28 @@
         arxiv_version: r.arxiv_version,
         processing_stage: (r.reconcile && r.reconcile.stage) || "FETCHING",
         reader_url: r.reader_url,
+        app_reader_url: r.app_reader_url || `/read/${r.paper_id}`,
         user_ann_count: 0,
         map_ready: false,
       };
       if (cardEl) { cardEl.innerHTML = cardHTML(c, c._no); requestAnimationFrame(() => fitCard(cardEl)); }
-      toast(r.already_linked ? "已在 AcadeMate 中，已触发状态对账" : "已入库 AcadeMate，后台预热编译与翻译中");
+      refreshResumeStrip();
+      navigate("/read/" + encodeURIComponent(r.paper_id), { from: state.view });
     } catch (e) {
       if (e.status === 409 && e.message === "BUDGET_EXCEEDED") {
         if (confirm("今日自动预热配额已达上限，仍要强制导入并预热这篇论文吗？")) {
-          return sendDeepRead(c, btn, cardEl, true, readd);
+          return openDeepRead(c, cardEl, true, readd);
         }
+      } else if (e.status === 401 || e.message === "NOT_BOUND") {
+        state.bridgeBound = false;
+        navigate("/read/" + encodeURIComponent(c.id), { from: state.view });
       } else {
-        toast("送精读失败：" + e.message);
+        toast("进入精读失败：" + e.message);
       }
     }
   }
 
-  // ---------------------------------------------------------------- card clicks & gestures
+  // ---------------------------------------------------------------- card clicks, double-tap & desktop keyboard
   let lastTap = { t: 0, x: 0, y: 0 };
   feedEl.addEventListener("click", (e) => {
     const el = e.target.closest(".card"); if (!el || el.classList.contains("skeleton")) return;
@@ -444,7 +640,7 @@
     if (b.dataset.act === "zoom" || (b.dataset.act === "detail" && !b.closest(".actions"))) {
       clearTimeout(feedEl._zoomT);
       const k = b.dataset.act;
-      feedEl._zoomT = setTimeout(() => (k === "zoom" ? openViewer(c.fig) : openDetail(c)), 320);
+      feedEl._zoomT = setTimeout(() => (k === "zoom" ? openViewer(c.fig) : openDetail(c)), 260);
       return;
     }
     act(b.dataset.act, c, b, el);
@@ -458,7 +654,7 @@
       sendEvent(c.id, c[key] ? kind : "un" + kind);
       toast(c[key] ? (kind === "like" ? "喜欢 · 会推荐更多类似的" : "已收进书房") : "已取消");
     } else if (kind === "deep") {
-      sendDeepRead(c, btn, cardEl);
+      openDeepRead(c, cardEl);
     } else if (kind === "hide") {
       c.hidden = true;
       sendEvent(c.id, "hide");
@@ -473,6 +669,33 @@
       openDetail(c);
     }
   }
+
+  document.addEventListener("keydown", (e) => {
+    if (state.view !== "feed") return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target && e.target.tagName) || "";
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+    if (!$("#sheet").classList.contains("hidden") || !$("#viewer").classList.contains("hidden") || !$("#login-overlay").classList.contains("hidden")) return;
+    const cards = $$(".card:not(.skeleton)", feedEl);
+    if (!cards.length) return;
+    const curIdx = Math.max(0, cards.findIndex((x) => x.dataset.id === state.current));
+    const curEl = cards[curIdx];
+    const c = state.cards.find((x) => x.id === curEl?.dataset.id);
+    if (e.key === "j" || e.key === "ArrowDown") {
+      e.preventDefault();
+      cards[Math.min(cards.length - 1, curIdx + 1)]?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
+    } else if (e.key === "k" || e.key === "ArrowUp") {
+      e.preventDefault();
+      cards[Math.max(0, curIdx - 1)]?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
+    } else if (e.key === "Enter" && c) {
+      e.preventDefault();
+      openDeepRead(c, curEl);
+    } else if (e.key === "l" && c) {
+      act("like", c, $(".actions .like", curEl), curEl);
+    } else if (e.key === "s" && c) {
+      act("save", c, $(".actions .save", curEl), curEl);
+    }
+  });
 
   async function refreshFeed() {
     const btn = $("#btn-refresh"); btn.classList.add("spin");
@@ -502,8 +725,8 @@
             <div class="in-sum">${esc(it.public_summary)}</div>
             ${it.private_context ? `<div class="in-priv">${esc(it.private_context)}</div>` : ""}
             <div class="btn-row">
-              ${it.action_url ? `<button class="btn small ghost" data-open="${esc(it.action_url)}" data-seq="${it.seq}">打开</button>` : ""}
-              ${it.arxiv_id ? `<button class="btn small" data-send-aid="${esc(it.arxiv_id)}" data-seq="${it.seq}">送去精读</button>` : ""}
+              ${it.action_url ? `<button class="btn xs subtle" data-open="${esc(it.action_url)}" data-seq="${it.seq}">查看</button>` : ""}
+              ${it.arxiv_id ? `<button class="btn xs accent" data-send-aid="${esc(it.arxiv_id)}" data-seq="${it.seq}">进入精读</button>` : ""}
             </div>
           </div>`).join("")
       : `<div class="empty">收件箱暂无推送</div>`;
@@ -511,7 +734,7 @@
       <div class="kicker">Digest Inbox · 推送收件箱</div>
       <div class="btn-row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
         <h3 style="margin:0">精选与提醒</h3>
-        <button class="btn small ghost" id="in-read-all">全部已读</button>
+        <button class="btn xs subtle" id="in-read-all">全部已读</button>
       </div>
       <div>${rows}</div>`);
     $("#in-read-all")?.addEventListener("click", async () => {
@@ -522,15 +745,23 @@
       await api(`/api/digest/${b.dataset.seq}/read`, { method: "POST" }).catch(() => {});
       const u = b.dataset.open;
       closeSheet();
-      if (u.startsWith("/p/")) { state.pin = u.slice(3); refreshFeed(); showView("feed"); }
+      if (u.startsWith("/p/")) navigate(`/?p=${encodeURIComponent(u.slice(3))}`);
+      else if (u.startsWith("/")) navigate(u);
       else openUrl(u);
     }));
     $$("#sheet-content [data-send-aid]").forEach((b) => b.addEventListener("click", async () => {
       await api(`/api/digest/${b.dataset.seq}/read`, { method: "POST" }).catch(() => {});
-      try {
-        await api(`/api/bridge/send/${encodeURIComponent(b.dataset.sendAid)}`, { method: "POST", body: {} });
-        toast("已送往 AcadeMate 预热");
-      } catch (e) { toast("失败：" + e.message); }
+      const aid = b.dataset.sendAid;
+      closeSheet();
+      if (state.bridgeBound) {
+        try {
+          const r = await api(`/api/bridge/send/${encodeURIComponent(aid)}`, { method: "POST", body: {} });
+          refreshResumeStrip();
+          navigate("/read/" + encodeURIComponent(r.paper_id), { from: state.view });
+        } catch (e) { toast("失败：" + e.message); }
+      } else {
+        navigate("/read/" + encodeURIComponent(aid), { from: state.view });
+      }
     }));
   }
   $("#btn-inbox").addEventListener("click", () => openInbox().catch((e) => toast(e.message)));
@@ -539,10 +770,7 @@
   let digestCursor = Number(ls.get("digest_cursor", 0)) || 0;
   function updateDigestCursor(seq) {
     const n = Number(seq) || 0;
-    if (n > digestCursor) {
-      digestCursor = n;
-      ls.set("digest_cursor", digestCursor);
-    }
+    if (n > digestCursor) { digestCursor = n; ls.set("digest_cursor", digestCursor); }
   }
   function connectDigestSSE() {
     if (inboxES) { inboxES.close(); inboxES = null; }
@@ -563,35 +791,31 @@
     } catch {}
   }
 
-  // ---------------------------------------------------------------- sheets & viewer
-  function openSheet(html) { $("#sheet-content").innerHTML = html; $("#sheet").classList.remove("hidden"); }
-  const closeSheet = () => $("#sheet").classList.add("hidden");
-  $(".sheet-backdrop").addEventListener("click", closeSheet);
-
+  // ---------------------------------------------------------------- paper detail & note sheets
   function openDetail(c) {
     const roles = c.roles || {}, tag = {};
     for (const [k, v] of Object.entries(roles)) tag[v] = k[0];
     const sents = c.sents && c.sents.length ? c.sents : [c.abstract];
-    const g = c.glance || {};
     openSheet(`
       <div class="kicker">${esc(c.primary)} · ${esc(c.published)}${c.venue ? " · " + esc(c.venue) : ""}${tierText(c) ? " · " + tierText(c) : ""}</div>
       <h3 lang="en">${esc(c.title)}</h3>
       ${c.fig ? `<figure class="sheet-fig" data-zoom="${esc(c.fig)}"><img alt="Key figure" src="${esc(c.fig)}" onerror="this.parentNode.remove()"></figure>` : ""}
-      ${c.why && c.why.anchor_quote ? `<div class="status-box" style="margin-bottom:10px">精读溯源（《${esc(c.why.anchor_paper)}》）：${esc(c.why.anchor_quote)}</div>` : ""}
+      ${c.why && c.why.anchor_quote ? `<div class="status-box warm" style="margin-bottom:10px">精读溯源（《${esc(c.why.anchor_paper)}》）：${esc(c.why.anchor_quote)}</div>` : ""}
       ${Object.keys(roles).length ? `<div class="legend"><span class="lg-p">问题</span><span class="lg-m">方法</span><span class="lg-r">结果</span><em>原文摘要</em></div>` : ""}
       <p class="abs" lang="en">${sents.map((t, i) => `<span class="${tag[i] ? "s-" + tag[i] : ""}">${hi(t)}</span>`).join(" ")}</p>
       <p class="authors-all">${c.authors.map(esc).join(", ")}</p>
       <p class="meta-line">arXiv:${esc(c.id)} · ${esc(c.categories.join(" "))}</p>
       <div class="links">
-        ${c.academate && c.academate.reader_url ? `<button class="primary" data-u="${esc(c.academate.reader_url)}">在 AcadeMate 打开</button><button id="sh-readd-deep">重新补入库</button>` : `<button class="primary" id="sh-send-deep">送去 AcadeMate 精读</button>`}
+        <button class="primary" id="sh-open-deep">${c.academate ? "进入精读工作台 →" : (state.bridgeBound ? "送去精读并打开 →" : "打开阅读视图 →")}</button>
+        ${c.academate ? `<button id="sh-readd-deep">重新同步入库</button>` : ""}
         <button data-u="${esc(c.pdf_url)}">PDF</button>
-        <button data-u="${esc(c.html_url)}">HTML 全文</button>
+        <button data-u="${esc(c.html_url)}">arXiv HTML</button>
         <button data-u="${esc(c.arxiv_url)}">arXiv</button>
       </div>`);
     $$("#sheet-content [data-u]").forEach((b) => b.addEventListener("click", () => openUrl(b.dataset.u)));
     $("#sheet-content .sheet-fig")?.addEventListener("click", (e) => openViewer(e.currentTarget.dataset.zoom));
-    $("#sh-send-deep")?.addEventListener("click", () => { closeSheet(); sendDeepRead(c, null, null, false, false); });
-    $("#sh-readd-deep")?.addEventListener("click", () => { closeSheet(); sendDeepRead(c, null, null, false, true); });
+    $("#sh-open-deep")?.addEventListener("click", () => { closeSheet(); openDeepRead(c); });
+    $("#sh-readd-deep")?.addEventListener("click", () => { closeSheet(); openDeepRead(c, null, false, true); });
   }
 
   function openNote(c, btn) {
@@ -607,17 +831,13 @@
     };
   }
 
-  const viewer = $("#viewer");
-  function openViewer(src) { if (!src) return; $("img", viewer).src = src; viewer.classList.remove("hidden", "zoom"); }
-  viewer.addEventListener("click", (e) => { if (e.target.tagName === "IMG") viewer.classList.toggle("zoom"); else viewer.classList.add("hidden"); });
-
   async function share(c) {
+    const u = `${location.origin}/p/${encodeURIComponent(c.id)}`;
     try {
       if (navigator.share) return await navigator.share({ title: c.title, url: c.arxiv_url });
-      await navigator.clipboard.writeText(`${c.title}\n${c.arxiv_url}`); toast("链接已复制");
+      await navigator.clipboard.writeText(`${c.title}\n${c.arxiv_url}\n${u}`); toast("链接已复制");
     } catch {}
   }
-  const openUrl = (u) => window.open(u, "_blank", "noopener");
 
   // ---------------------------------------------------------------- library
   let libKind = "like";
@@ -627,12 +847,18 @@
       const r = await api(`/api/library?kind=${libKind}`);
       if (!r.cards.length) { list.innerHTML = `<div class="empty">暂无记录</div>`; return; }
       list.innerHTML = r.cards.map((c, i) => `
-        <div class="lib-item" data-i="${i}">
-          <div class="t"><span class="marks">${c.liked ? "♥" : ""}${c.saved ? "❘" : ""}</span>${esc(c.title)}</div>
-          <div class="s">${esc(c.first_author)}${c.n_authors > 1 ? " et al." : ""} · ${esc(c.published)} · ${esc(c.id)} ${c.academate ? `· AcadeMate:${esc(c.academate.processing_stage || "已入库")}` : ""}</div>
-          ${c.note ? `<div class="n">${esc(c.note)}</div>` : ""}
+        <div class="lib-item">
+          <div class="lib-item-main" data-detail-i="${i}">
+            <div class="t" lang="en"><span class="marks">${c.liked ? "♥" : ""}${c.saved ? "❘" : ""}</span>${esc(c.title)}</div>
+            <div class="s">${esc(c.first_author)}${c.n_authors > 1 ? " et al." : ""} · ${esc(c.published)} · ${esc(c.id)}${c.academate ? ` · 精读：${esc(c.academate.processing_stage || "已入库")}` : ""}</div>
+            ${c.note ? `<div class="n">${esc(c.note)}</div>` : ""}
+          </div>
+          <div class="lib-item-acts">
+            <button class="btn xs ${c.academate ? "accent" : "subtle"}" data-read-i="${i}">${c.academate ? "进入精读" : "阅读"}</button>
+          </div>
         </div>`).join("");
-      $$(".lib-item", list).forEach((el) => el.addEventListener("click", () => openDetail(r.cards[+el.dataset.i])));
+      $$("[data-detail-i]", list).forEach((el) => el.addEventListener("click", () => openDetail(r.cards[+el.dataset.detailI])));
+      $$("[data-read-i]", list).forEach((el) => el.addEventListener("click", () => openDeepRead(r.cards[+el.dataset.readI])));
     } catch (e) { list.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
   }
   $("#lib-tabs").addEventListener("click", (e) => {
@@ -651,9 +877,10 @@
     a.download = `paperloom-${kind}-${today()}.${ext}`; a.click();
   });
 
-  // ---------------------------------------------------------------- settings (Bridge, Push, Profile, Library)
+  // ---------------------------------------------------------------- settings
   let cats = [];
   function renderBridgeStatus(b) {
+    state.bridgeBound = !!b.bound;
     const el = $("#s-bridge-status");
     const st = b.reauth_required ? "需重新绑定" : b.bound ? "已绑定" : "未绑定";
     const bud = b.prewarm_budget || { used: 0, limit: 5 };
@@ -688,7 +915,7 @@
       ? data.items.map((ep) => `
           <div class="ep-row">
             <div><b>${esc(ep.label)}</b> <small>${esc(ep.channel)} · ${esc(ep.tiers.join(","))}</small></div>
-            <button class="btn small ghost" data-del-ep="${esc(ep.endpoint_id)}">删除</button>
+            <button class="btn xs subtle" data-del-ep="${esc(ep.endpoint_id)}">删除</button>
           </div>`).join("")
       : `<div class="meta-line">尚未配置外部推送端点（站内 SSE 收件箱默认已启用）。</div>`;
     $$("[data-del-ep]", box).forEach((b) => b.addEventListener("click", async () => {
@@ -737,22 +964,17 @@
 
   $("#s-save-profile").addEventListener("click", async () => {
     await api("/api/profile", { method: "PUT", body: { topic: $("#s-topic").value, keywords: $("#s-keywords").value, negative_keywords: $("#s-neg-keywords").value, prefs: readPrefs($("#prefs")) } });
-    toast("已更新品味画像"); refreshFeed(); showView("feed");
+    toast("已更新品味画像"); refreshFeed(); navigate("/");
   });
 
   $("#seed-go").addEventListener("click", async () => {
     const text = $("#seed-text").value.trim();
     if (!text) { toast("请先粘贴至少一个 arXiv ID、链接或 BibTeX"); return; }
-    const btn = $("#seed-go");
-    const out = $("#seed-out");
+    const btn = $("#seed-go"), out = $("#seed-out");
     btn.disabled = true;
     toast("正在从 arXiv 拉取并计算向量…", 3000);
     try {
-      const r = await api("/api/taste/seed-papers", {
-        method: "POST",
-        body: { text, mark: $("#seed-mark").value },
-        timeout: 120000,
-      });
+      const r = await api("/api/taste/seed-papers", { method: "POST", body: { text, mark: $("#seed-mark").value }, timeout: 120000 });
       out.innerHTML = `识别 <b>${r.requested}</b> 篇 · 成功入库/命中 <b>${r.found_ids.length}</b> 篇（新拉取 ${r.newly_fetched}，新编码 ${r.embedded}）`
         + (r.missing_ids.length ? `<br>未在 arXiv 找到：${esc(r.missing_ids.join(", "))}` : "");
       out.classList.remove("hidden");
@@ -760,14 +982,9 @@
         $("#seed-text").value = "";
         toast(`已导入 ${r.found_ids.length} 篇种子论文并更新品味`);
         loadSettings();
-      } else {
-        toast("未能从 arXiv 获取对应论文");
-      }
-    } catch (e) {
-      toast("导入失败：" + e.message);
-    } finally {
-      btn.disabled = false;
-    }
+      } else toast("未能从 arXiv 获取对应论文");
+    } catch (e) { toast("导入失败：" + e.message); }
+    finally { btn.disabled = false; }
   });
 
   $("#j-save").addEventListener("click", async () => {
@@ -784,13 +1001,8 @@
     };
     const key = $("#j-key").value.trim();
     if (key) body.api_key = key;
-    try {
-      const res = await api("/api/taste/judge", { method: "PUT", body });
-      renderJudgeConfig(res);
-      toast("LLM Judge 配置已保存");
-    } catch (e) {
-      toast("保存失败：" + e.message);
-    }
+    try { renderJudgeConfig(await api("/api/taste/judge", { method: "PUT", body })); toast("LLM Judge 配置已保存"); }
+    catch (e) { toast("保存失败：" + e.message); }
   });
 
   $("#b-bind").addEventListener("click", async () => {
@@ -798,12 +1010,12 @@
     if (!password) { toast("请输入 AcadeMate 密码"); return; }
     try {
       const b = await api("/api/bridge/bind", { method: "POST", body: { username: $("#b-user").value.trim() || null, password, api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim() } });
-      $("#b-pass").value = ""; renderBridgeStatus(b); toast("已绑定 AcadeMate");
+      $("#b-pass").value = ""; renderBridgeStatus(b); refreshResumeStrip(); toast("已绑定 AcadeMate 精读引擎");
     } catch (e) {
       if (e.status === 409 && e.message === "REBIND_CONFIRMATION_REQUIRED") {
         if (confirm("切换到不同 AcadeMate 账号会清空旧账号的同步批注与映射，确认继续吗？")) {
           const b = await api("/api/bridge/bind", { method: "POST", body: { username: $("#b-user").value.trim() || null, password, api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim(), force_rebind: true } });
-          $("#b-pass").value = ""; renderBridgeStatus(b); toast("已重新绑定");
+          $("#b-pass").value = ""; renderBridgeStatus(b); refreshResumeStrip(); toast("已重新绑定");
         }
       } else toast("绑定失败：" + e.message);
     }
@@ -811,19 +1023,21 @@
   $("#b-unbind").addEventListener("click", async () => {
     const clear = confirm("是否同时清空本地缓存的 AcadeMate 批注锚点与映射？");
     renderBridgeStatus(await api(`/api/bridge/unbind?clear_data=${clear}`, { method: "POST" }));
-    toast("已解绑");
+    refreshResumeStrip(); toast("已解绑");
   });
   $("#b-sync").addEventListener("click", async () => {
-    try { await api("/api/bridge/sync?check_versions=true", { method: "POST" }); toast("已完成反向同步与版本检查"); loadSettings(); }
+    try { await api("/api/bridge/sync?check_versions=true", { method: "POST" }); toast("已完成反向同步与版本检查"); loadSettings(); refreshResumeStrip(); }
     catch (e) { toast("同步失败：" + e.message); }
   });
   $("#b-save-cfg").addEventListener("click", async () => {
-    const b = await api("/api/bridge/config", { method: "PUT", body: {
-      api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim(),
-      auto_prewarm_translation: $("#b-pre-trans").checked, auto_prewarm_visual_map: $("#b-pre-map").checked,
-      max_prewarm_per_day: +$("#b-cap").value,
-    } });
-    renderBridgeStatus(b); toast("预热策略已保存");
+    try {
+      const b = await api("/api/bridge/config", { method: "PUT", body: {
+        api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim(),
+        auto_prewarm_translation: $("#b-pre-trans").checked, auto_prewarm_visual_map: $("#b-pre-map").checked,
+        max_prewarm_per_day: +$("#b-cap").value,
+      } });
+      renderBridgeStatus(b); toast("预热策略已保存");
+    } catch (e) { toast("保存失败：" + e.message); }
   });
 
   function urlBase64ToUint8Array(base64String) {
@@ -845,7 +1059,6 @@
       toast("当前设备 Web Push 已开启"); loadEndpoints();
     } catch (e) { toast("开启失败：" + e.message); }
   });
-
   $("#n-add-bark").addEventListener("click", async () => {
     const server_url = $("#n-bark-url").value.trim(), device_key = $("#n-bark-key").value.trim();
     if (!server_url || !device_key) { toast("请填写 Bark 地址与 Device Key"); return; }
@@ -880,27 +1093,21 @@
   $("#s-theme").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; reading.theme = b.dataset.v; ls.set("theme", reading.theme); applyReading(); });
   $("#s-font").addEventListener("input", (e) => { reading.font = +e.target.value; ls.set("font", reading.font); applyReading(); requestAnimationFrame(refitAll); });
 
-  function showView(v) {
-    $$(".view").forEach((x) => x.classList.toggle("active", x.id === "view-" + v));
-    $$(".tabbar button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
-    if (v !== "feed") leaveCurrent(); else requestAnimationFrame(refitAll);
-    if (v === "library") loadLibrary();
-    if (v === "settings") loadSettings();
-  }
-  $(".tabbar").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) showView(b.dataset.view); });
-
   // ---------------------------------------------------------------- login + boot
-  $("#l-go").addEventListener("click", async () => {
+  async function doLogin() {
     try {
       await api("/api/auth/login", { method: "POST", body: { password: $("#l-pass").value } });
       $("#l-pass").value = "";
       $("#login-overlay").classList.add("hidden");
       await startAuthed();
     } catch { toast("密码错误"); }
-  });
+  }
+  $("#l-go").addEventListener("click", doLogin);
+  $("#l-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
 
   const EXAMPLES = ["bimanual manipulation, diffusion policy", "vision-language-action models", "LLM reasoning with reinforcement learning", "long-context KV cache efficiency"];
   async function startAuthed() {
+    state.authed = true;
     await flushPending();
     const profile = await api("/api/profile", { timeout: 10000 });
     api("/api/digest/inbox?limit=1").then((d) => {
@@ -908,7 +1115,10 @@
       if (d.latest_seq) updateDigestCursor(d.latest_seq);
     }).catch(() => {});
     connectDigestSSE();
-    if (profile && !profile.topic) {
+    refreshResumeStrip();
+
+    const initialRoute = parseRoute(location.pathname, location.search, location.hash);
+    if (profile && !profile.topic && initialRoute.view === "feed") {
       renderPrefs($("#o-prefs"), profile.prefs);
       $("#ob-examples").innerHTML = EXAMPLES.map((x) => `<button>${esc(x)}</button>`).join("");
       $("#ob-examples").onclick = (e) => {
@@ -921,17 +1131,16 @@
         if (!topic) { toast("先写至少一个研究方向"); return; }
         await api("/api/profile", { method: "PUT", body: { topic, keywords: $("#o-keywords").value, prefs: readPrefs($("#o-prefs")) } });
         $("#onboard").classList.add("hidden");
-        loadMore();
+        applyRoute(initialRoute);
       };
       return;
     }
-    loadMore();
+    applyRoute(initialRoute);
   }
 
   async function boot() {
     applyReading();
     renderCount(false);
-    state.pin = new URLSearchParams(location.search).get("p");
     try {
       const auth = await api("/api/auth/status", { timeout: 10000 });
       state.authMode = auth.mode;
