@@ -22,6 +22,20 @@
     failed: { text: "失败", cls: "tier-s" },
   };
 
+  const PROVIDER_LABELS = {
+    openai_compatible: "OpenAI 兼容网关（推荐，支持中转 / 本地网关）",
+    openai: "OpenAI 官方 / 兼容接口",
+    deepseek: "DeepSeek",
+    glm: "智谱 GLM",
+  };
+
+  function normalizeProvider(provider, supported) {
+    const raw = String(provider || "").trim().toLowerCase();
+    const mapped = (raw === "custom" || raw === "openrouter") ? "openai_compatible" : raw;
+    if (supported.includes(mapped)) return mapped;
+    return supported[0] || "openai_compatible";
+  }
+
   function urlBase64ToUint8Array(base64String) {
     const pad = "=".repeat((4 - (base64String.length % 4)) % 4);
     const raw = atob((base64String + pad).replace(/-/g, "+").replace(/_/g, "/"));
@@ -125,6 +139,15 @@
       const p = st.profile || {};
       const s = st.status || {};
       const j = s.job || {};
+      const wmEntries = Object.entries(s.oai_watermarks || {}).sort(([a], [b]) => a.localeCompare(b));
+      const backendLabel = s.arxiv_backend === "oai-pmh" ? "arXiv OAI-PMH 2.0 增量同步" : (s.arxiv_backend || "arXiv");
+      const syncRunNote = j.running ? ` · 正在同步（${esc(j.stage || "进行中")}）` : "";
+      const wmLine = wmEntries.length
+        ? `<br>类目水位：${wmEntries.map(([cat, dt]) => `${esc(cat)} ${esc(dt)}`).join(" · ")}`
+        : "";
+      const syncErrBox = j.last_error
+        ? `<div class="status-box warm"><b>上次同步异常：</b>${esc(j.last_error)}</div>`
+        : "";
       pane.innerHTML = `
         <section class="s-card">
           <h2>我的研究课题与品味</h2>
@@ -157,7 +180,8 @@
 
         <section class="s-card">
           <h2>arXiv 论文库与抓取源</h2>
-          <div class="status-box">论文 ${(s.papers || 0).toLocaleString()} 篇 · 向量索引 ${(s.indexed || 0).toLocaleString()}（${esc(s.embed_generation?.gen_id || "")}）<br>最新 ${esc((s.newest || "—").slice(0, 10))} · 上次同步 ${esc(j.last_sync || "—")}</div>
+          <div class="status-box">论文 ${(s.papers || 0).toLocaleString()} 篇 · 向量索引 ${(s.indexed || 0).toLocaleString()}（${esc(s.embed_generation?.gen_id || "")}）<br>数据源：${esc(backendLabel)} · 最新 ${esc((s.newest || "—").slice(0, 10))} · 上次同步 ${esc(j.last_sync || "—")}${syncRunNote}${wmLine}</div>
+          ${syncErrBox}
           <label for="s-cat-add">arXiv 类目（点 × 删除，回车添加，如 cs.RO / cs.CL）</label>
           <div id="s-cats" class="chips"></div>
           <input id="s-cat-add" placeholder="添加类目后回车" enterkeyhint="done">
@@ -221,7 +245,8 @@
       });
       $("#s-sync", pane).addEventListener("click", async () => {
         const r = await api("/api/sync", { method: "POST" });
-        toast(r.started ? "已启动后台同步" : "同步任务已在运行中");
+        toast(r.started ? "已启动后台同步（OAI-PMH 2.0）" : "同步任务已在运行中");
+        setTimeout(() => { if (st.tab === "taste") load("taste"); }, 1200);
       });
       $("#s-reset-seen", pane).addEventListener("click", async () => {
         await api("/api/reset_seen", { method: "POST" });
@@ -408,14 +433,24 @@
       const bud = conn.prewarm_budget || { used: 0, limit: 5 };
       const needsBootstrap = !conn.bound && conn.setup && conn.setup.owner_required;
 
+      const engineAiBadge = (conn.bound && es)
+        ? (es.llm_configured
+          ? `<span class="pill-badge ready">精读 AI 已激活 · ${esc(es.llm_provider || ec?.provider || "")}</span>`
+          : `<span class="pill-badge tier-s">精读 AI 未就绪</span>`)
+        : "";
+
       const statusBanner = conn.bound
         ? `<div class="status-box sage" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <span><b>精读引擎已就绪</b> · ${conn.reachable ? "在线" : "离线重连中"} · 已精读 ${conn.linked_papers || 0} 篇 · 品味锚点 ${conn.synced_anchors || 0} 条 · 今日预热 ${bud.used}/${bud.limit}</span>
-            <button class="btn xs subtle" id="eng-sync">立即同步</button>
+            <div class="btn-row" style="align-items:center">${engineAiBadge}<button class="btn xs subtle" id="eng-sync">立即同步</button></div>
           </div>`
         : needsBootstrap
           ? `<div class="status-box warm"><b>检测到全新内置精读引擎</b> · 只需在下方完成一次激活，即可自动启用双语编译、理解图与 AI 问答，无需打开任何外部管理页。</div>`
           : `<div class="status-box warm"><b>精读引擎尚未连接</b> · 请在下方「引擎连接详情」中绑定已有实例，或在 Docker 部署时设置 <code>ACADEMATE_AUTO_PASSWORD</code> 实现自动托管连接。</div>`;
+
+      const engineWarnBanner = ai.engine_status_warning
+        ? `<div class="status-box warm" id="ai-engine-warn"><b>精读 AI 诊断告警：</b>${esc(ai.engine_status_warning)}</div>`
+        : "";
 
       const bootstrapCard = needsBootstrap ? `
         <section class="s-card" style="border-top:3px solid var(--red)">
@@ -430,11 +465,14 @@
           <div class="btn-row"><button class="btn small accent" id="bs-go">激活并自动连接</button></div>
         </section>` : "";
 
-      const sharedProvider = ec?.provider || "openai";
+      const supportedProviders = (ai.supported_providers && ai.supported_providers.length)
+        ? ai.supported_providers
+        : ["openai_compatible", "openai", "deepseek", "glm"];
+      const sharedProvider = normalizeProvider(ec?.provider || judge.provider || "openai_compatible", supportedProviders);
       const sharedBase = ec?.api_base || judge.api_base || "";
       const sharedModel = ec?.model || judge.model || "";
       const keyPlaceholder = ec?.configured
-        ? `精读引擎已配置 (…${ec.masked_suffix || "****"}) · 留空保持不变`
+        ? `精读引擎已配置 (…${ec.masked_suffix || "****"}) · 留空保持不变；更换网关/供应商请重填以同步`
         : judge.has_api_key
           ? "精排已配置 Key · 填新 Key 可同步至精读引擎"
           : "输入 API Key";
@@ -443,12 +481,13 @@
         <section class="s-card">
           <h2>统一 AI 模型与精读引擎</h2>
           ${statusBanner}
+          ${engineWarnBanner}
           <div class="s-grid-2">
             <div>
-              <label for="ai-prov">AI 提供商</label>
+              <label for="ai-prov">AI 提供商（精读引擎与 AI 精排共同支持）</label>
               <select id="ai-prov">
-                ${[["openai", "OpenAI / 兼容接口"], ["deepseek", "DeepSeek"], ["glm", "智谱 GLM"], ["anthropic", "Anthropic"], ["openrouter", "OpenRouter"], ["custom", "自定义 OpenAI 兼容"]].map(([v, l]) =>
-                  `<option value="${v}" ${sharedProvider === v ? "selected" : ""}>${l}</option>`
+                ${supportedProviders.map((v) =>
+                  `<option value="${esc(v)}" ${sharedProvider === v ? "selected" : ""}>${esc(PROVIDER_LABELS[v] || v)}</option>`
                 ).join("")}
               </select>
             </div>
@@ -475,7 +514,11 @@
               <label class="chk"><input type="checkbox" id="j-priv" ${judge.allow_private_notes_to_remote_llm ? "checked" : ""}> 允许向远程 LLM 发送私人批注摘要（默认关闭；推荐理由仅站内可见）</label>
             </div>
           </details>
-          <div class="btn-row"><button class="btn small accent" id="ai-save-all">保存统一 AI 配置</button></div>
+          <div class="btn-row">
+            <button class="btn small accent" id="ai-save-all">保存统一 AI 配置</button>
+            <button class="btn small subtle" id="ai-test-btn">测试 AI 连通性</button>
+          </div>
+          <div id="ai-test-out" class="status-box hidden"></div>
         </section>
 
         ${bootstrapCard}
@@ -600,9 +643,45 @@
         if (keyVal) body.api_key = keyVal;
         try {
           st.overview = await api("/api/engine/ai", { method: "PUT", body, timeout: 25000 });
-          toast("统一 AI 配置已保存");
+          if (st.overview?.ai?.engine_status_warning) {
+            toast("配置已保存，但精读引擎存在告警，请查看上方诊断提示", 4200);
+          } else {
+            toast("统一 AI 配置已保存");
+          }
           render();
-        } catch (err) { toast("保存失败：" + err.message); }
+        } catch (err) { toast("保存失败：" + err.message, 4200); }
+      });
+
+      $("#ai-test-btn", pane)?.addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        const out = $("#ai-test-out", pane);
+        const body = {
+          provider: $("#ai-prov", pane).value,
+          api_base: $("#ai-base", pane).value.trim(),
+          model: $("#ai-model", pane).value.trim(),
+        };
+        const keyVal = $("#ai-key", pane).value.trim();
+        if (keyVal) body.api_key = keyVal;
+        btn.disabled = true;
+        out.className = "status-box";
+        out.textContent = "正在测试 AI 网关连通性…";
+        try {
+          const r = await api("/api/engine/ai/test", { method: "POST", body, timeout: 25000 });
+          const engOk = !conn.bound || r.engine_llm_configured;
+          out.className = (r.ok && engOk) ? "status-box sage" : "status-box warm";
+          const lat = r.latency_ms ? `（${r.latency_ms} ms）` : "";
+          const engLine = conn.bound
+            ? `<br>精读引擎状态：${r.engine_llm_configured ? `已激活（${esc(r.engine_provider || "—")}）` : "尚未激活（如刚修改配置请先点击「保存统一 AI 配置」，或确认引擎已重建）"}`
+            : "";
+          out.innerHTML = `<b>${r.ok ? "网关连通正常" : "网关连通失败"}</b> · ${esc(r.detail || "")}${lat}<br>模型：${esc(r.model || "—")} · 地址：${esc(r.api_base || "—")}${engLine}`;
+          toast(r.ok ? "AI 网关连通测试通过" : ("连通测试未通过：" + (r.detail || "")), 3200);
+        } catch (err) {
+          out.className = "status-box warm";
+          out.innerHTML = `<b>连通性测试失败：</b>${esc(err.message)}`;
+          toast("测试失败：" + err.message, 4000);
+        } finally {
+          btn.disabled = false;
+        }
       });
 
       $("#eng-save-prompt", pane)?.addEventListener("click", async () => {

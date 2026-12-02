@@ -1,12 +1,14 @@
-"""Fetch paper metadata from the arXiv API (export.arxiv.org), upsert, and hydrate by ID."""
+"""Harvest arXiv OAI-PMH metadata, upsert, and hydrate by ID (Atom fallback)."""
 from __future__ import annotations
 
 import json
 import logging
 import re
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 
 import httpx
 
@@ -57,6 +59,187 @@ def parse_entry(e: ET.Element) -> dict | None:
         "journal_ref": _clean(e.findtext("arxiv:journal_ref", default="", namespaces=NS)),
         "doi": _clean(e.findtext("arxiv:doi", default="", namespaces=NS)),
     }
+
+
+OAI_URL = "https://oaipmh.arxiv.org/oai"
+OAI_NS = {"o": "http://www.openarchives.org/OAI/2.0/", "r": "http://arxiv.org/OAI/arXivRaw/"}
+_PHYSICS = {"astro-ph", "cond-mat", "gr-qc", "hep-ex", "hep-lat", "hep-ph", "hep-th",
+            "math-ph", "nlin", "nucl-ex", "nucl-th", "physics", "quant-ph"}
+_OTHER_ARCHIVES = {"cs", "math", "stat", "eess", "econ", "q-bio", "q-fin"}
+_ACCENTS = {'"': "\u0308", "'": "\u0301", "~": "\u0303", "c": "\u0327", "`": "\u0300",
+            "^": "\u0302", "v": "\u030c", "u": "\u0306", "H": "\u030b", "=": "\u0304", ".": "\u0307"}
+
+
+def category_to_oai_set(cat: str) -> str:
+    archive, _, sub = cat.strip().partition(".")
+    if archive not in _PHYSICS | _OTHER_ARCHIVES or (sub and not re.fullmatch(r"[A-Za-z-]+", sub)):
+        raise ValueError(f"Unknown arXiv category: {cat}")
+    prefix = f"physics:{archive}" if archive in _PHYSICS else archive
+    return f"{prefix}:{sub}" if sub and archive in _PHYSICS else (f"{archive}:{archive}:{sub}" if sub else prefix)
+
+
+def decode_tex_accents(text: str) -> str:
+    def accent(match):
+        letter = match.group(2) or match.group(3)
+        return unicodedata.normalize("NFC", letter + _ACCENTS[match.group(1)])
+    text = re.sub(r"\\([\"'~c`^vuH=.])\s*(?:\{([A-Za-z])\}|([A-Za-z]))", accent, text)
+    for command, value in {"o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "ss": "ß", "ae": "æ", "oe": "œ"}.items():
+        text = re.sub(r"\\" + command + r"(?![A-Za-z])", lambda _, value=value: value, text)
+    return _clean(text.replace("{", "").replace("}", ""))
+
+
+def parse_oai_authors(text: str) -> list[dict]:
+    # Separate author names only outside (possibly nested) affiliation parentheses.
+    parts, start, depth = [], 0, 0
+    for match in re.finditer(r"[()]|,|\band\b", text):
+        token = match.group()
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            parts.append(text[start:match.start()])
+            start = match.end()
+    parts.append(text[start:])
+    authors = []
+    for part in parts:
+        name, affiliations, start, depth = [], [], 0, 0
+        for i, char in enumerate(part):
+            if char == "(":
+                if depth == 0:
+                    name.append(part[start:i])
+                    start = i + 1
+                depth += 1
+            elif char == ")" and depth:
+                depth -= 1
+                if depth == 0:
+                    affiliations.append(decode_tex_accents(part[start:i]))
+                    start = i + 1
+        name.append(part[start:])
+        clean_name = decode_tex_accents(" ".join(name))
+        if clean_name:
+            authors.append({"name": clean_name, "aff": [a for a in affiliations if a]})
+    return authors
+
+
+def _oai_version_date(value: str) -> str:
+    if not value.strip():
+        return ""
+    parsed = parsedate_to_datetime(value.strip())
+    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_oai_record(record_el: ET.Element) -> tuple[dict | None, str | None]:
+    header = record_el.find("o:header", OAI_NS)
+    stamp = record_el.findtext("o:header/o:datestamp", namespaces=OAI_NS)
+    if header is not None and header.get("status") == "deleted":
+        return None, stamp
+    raw = record_el.find("o:metadata/r:arXivRaw", OAI_NS)
+    if raw is None:
+        return None, stamp
+
+    def field(name):
+        return _clean(raw.findtext(f"r:{name}", namespaces=OAI_NS))
+
+    aid = field("id")
+    if not aid:
+        return None, stamp
+    versions = {}
+    for version in raw.findall("r:version", OAI_NS):
+        number = int(version.get("version", "v1").removeprefix("v"))
+        versions[number] = _oai_version_date(version.findtext("r:date", default="", namespaces=OAI_NS))
+    newest = max(versions, default=1)
+    cats = field("categories").split()
+    return {
+        "id": aid, "version": newest, "title": field("title"), "abstract": field("abstract"),
+        "authors": parse_oai_authors(field("authors")), "categories": cats,
+        "primary_cat": cats[0] if cats else "", "published": versions.get(1, ""),
+        "updated": versions.get(newest) or (f"{stamp}T00:00:00Z" if stamp else ""),
+        "comment": field("comments"), "journal_ref": field("journal-ref"), "doi": field("doi"),
+    }, stamp
+
+
+class OAITransportError(RuntimeError):
+    """Transient failures for which GetRecord may fall back to the Atom API."""
+
+
+def _retry_after(value: str, attempt: int) -> float:
+    try:
+        return max(0, float(value))
+    except ValueError:
+        try:
+            return max(0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
+        except (ValueError, TypeError):
+            return min(60, 2 ** attempt)
+
+
+def _oai_get(client: httpx.Client, params: dict) -> ET.Element:
+    for attempt in range(4):
+        delay = 2 ** attempt
+        try:
+            response = client.get(OAI_URL, params=params, timeout=90)
+        except httpx.TransportError as exc:
+            last = type(exc).__name__
+        else:
+            if response.is_success:
+                root = ET.fromstring(response.content)
+                error = root.find("o:error", OAI_NS)
+                if error is not None and error.get("code") not in {"noRecordsMatch", "idDoesNotExist"}:
+                    raise RuntimeError(f"arXiv OAI error {error.get('code')}: {_clean(error.text)}")
+                return root
+            last = f"HTTP {response.status_code}"
+            if response.status_code != 429 and response.status_code < 500:
+                raise RuntimeError(f"arXiv OAI failed: {last}")
+            delay = _retry_after(response.headers.get("Retry-After", ""), attempt)
+        if attempt < 3:
+            time.sleep(delay)
+    raise OAITransportError(f"arXiv OAI failed after 4 attempts: {last}")
+
+
+class _OAIRecords:
+    """Iterable retaining server harvest dates, including empty/deleted-only pages."""
+
+    def __init__(self, params: dict, client, progress):
+        self.params, self.client, self.progress = params, client, progress
+        self.response_date = ""
+        self.max_datestamp = ""
+
+    def __iter__(self):
+        own = self.client is None
+        client = self.client or httpx.Client(headers={"User-Agent": UA}, follow_redirects=True)
+        params, count = self.params, 0
+        try:
+            while True:
+                root = _oai_get(client, params)
+                self.response_date = max(self.response_date, root.findtext("o:responseDate", default="", namespaces=OAI_NS))
+                for record in root.findall("o:ListRecords/o:record", OAI_NS):
+                    paper, stamp = parse_oai_record(record)
+                    self.max_datestamp = max(self.max_datestamp, stamp or "")
+                    if paper:
+                        count += 1
+                        yield paper, stamp
+                if self.progress:
+                    self.progress(count)
+                token = root.findtext("o:ListRecords/o:resumptionToken", default="", namespaces=OAI_NS).strip()
+                if not token:
+                    break
+                params = {"verb": "ListRecords", "resumptionToken": token}
+                time.sleep(DELAY)
+        finally:
+            if own:
+                client.close()
+
+
+def fetch_oai_records(oai_set: str, from_date: str, until_date: str | None = None, *, client=None, progress=None):
+    """Yield (paper, datestamp); response_date and max_datestamp remain available after iteration."""
+    params = {"verb": "ListRecords", "metadataPrefix": "arXivRaw", "set": oai_set, "from": from_date}
+    if until_date:
+        params["until"] = until_date
+    return _OAIRecords(params, client, progress)
+
+
+def oai_watermarks() -> dict[str, str]:
+    return json.loads(db.kv_get("oai_watermarks") or "{}")
 
 
 def _get(client: httpx.Client, params: dict) -> ET.Element:
@@ -139,6 +322,11 @@ WHERE excluded.version > papers.version
        OR (papers.authors IN ('[]', '') AND excluded.authors NOT IN ('[]', ''))
        OR (papers.categories = '' AND excluded.categories != '')
        OR (papers.source = 'academate_sync' AND excluded.source = 'arxiv')
+       OR (excluded.source = 'arxiv' AND (
+           (excluded.doi != '' AND excluded.doi IS NOT papers.doi)
+           OR (excluded.journal_ref != '' AND excluded.journal_ref IS NOT papers.journal_ref)
+           OR (excluded.comment != '' AND excluded.comment IS NOT papers.comment)
+       ))
      )
    )
 """
@@ -231,7 +419,7 @@ def extract_arxiv_ids(raw_text: str, *, max_ids: int = 100) -> list[str]:
 
 
 def fetch_by_ids(arxiv_ids: list[str], client: httpx.Client | None = None) -> list[dict]:
-    """Fetch canonical metadata from arXiv by explicit bare IDs (batched in chunks of 50)."""
+    """Hydrate explicit IDs using OAI GetRecord; Atom is a transient-failure fallback."""
     clean_ids = list(dict.fromkeys(re.sub(r"v\d+$", "", i.strip()) for i in arxiv_ids if i and i.strip()))
     if not clean_ids:
         return []
@@ -239,15 +427,21 @@ def fetch_by_ids(arxiv_ids: list[str], client: httpx.Client | None = None) -> li
     own = client is None
     cli = client or httpx.Client(headers={"User-Agent": UA}, follow_redirects=True)
     try:
-        for idx in range(0, len(clean_ids), 50):
-            chunk = clean_ids[idx : idx + 50]
-            root = _get(cli, {"id_list": ",".join(chunk), "max_results": len(chunk)})
-            for e in root.findall("a:entry", NS):
-                p = parse_entry(e)
-                if p:
-                    out.append(p)
-            if idx + 50 < len(clean_ids):
-                time.sleep(DELAY)
+        for index, aid in enumerate(clean_ids):
+            if index:
+                time.sleep(0.25)
+            try:
+                root = _oai_get(cli, {"verb": "GetRecord", "identifier": f"oai:arXiv.org:{aid}",
+                                      "metadataPrefix": "arXivRaw"})
+            except OAITransportError:
+                log.warning("arXiv OAI GetRecord unavailable; trying Atom metadata fallback")
+                root = _get(cli, {"id_list": aid, "max_results": 1})
+                out.extend(p for e in root.findall("a:entry", NS) if (p := parse_entry(e)))
+            else:
+                for record in root.findall("o:GetRecord/o:record", OAI_NS):
+                    paper, _ = parse_oai_record(record)
+                    if paper:
+                        out.append(paper)
     finally:
         if own:
             cli.close()
@@ -279,30 +473,52 @@ def hydrate_ids(arxiv_ids: list[str], *, source: str = "academate_sync", client:
     return _upsert_batch(batch)
 
 
-def ingest(cats: list[str], since: datetime, until: datetime | None = None, progress=None) -> int:
-    until = until or datetime.now(UTC)
-    now_iso = db.now_iso()
+def ingest(cats: list[str], since: datetime, until: datetime | None = None, progress=None,
+           *, full: bool = False, window_days: int | None = None) -> int:
+    """Increment metadata watermarks independently of the submission freshness window.
+
+    `since` is always the submission cutoff; window_days is accepted for callers
+    carrying pipeline options, without changing an explicitly supplied cutoff.
+    """
+    cutoff = since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now = datetime.now(UTC)
+    until_day = until.astimezone(UTC).date().isoformat() if until and until < now - timedelta(days=1) else None
+    watermarks = oai_watermarks()
+    seen_run_ids = set()
     n = 0
-    slice_end = until
-    while slice_end > since:
-        slice_start = max(since, slice_end - timedelta(days=7))
-        batch = []
-        for p in fetch_window(
-            cats,
-            slice_start,
-            slice_end,
-            progress=(lambda a, b, s=slice_start: progress and progress(f"{s:%m-%d} {a}/{b}")),
-        ):
-            p["authors"] = json.dumps(p["authors"], ensure_ascii=False)
-            p["categories"] = " ".join(p["categories"])
-            p["added"] = now_iso
-            p["source"] = "arxiv"
-            batch.append(p)
-            if len(batch) >= 500:
-                n += _upsert_batch(batch)
-                batch = []
-        if batch:
+    for cat in dict.fromkeys(cats):
+        oai_from = (since.date().isoformat() if full or cat not in watermarks else
+                    (date.fromisoformat(watermarks[cat]) - timedelta(days=2)).isoformat())
+        records = fetch_oai_records(category_to_oai_set(cat), oai_from, until_day,
+                                    progress=lambda count, cat=cat: progress and progress(f"{cat} {count}"))
+        max_stamp, batch = "", []
+        con = db.connect()
+        try:
+            for paper, stamp in records:
+                max_stamp = max(max_stamp, stamp or "")
+                categories = paper["categories"]
+                if cat not in categories and not ("." not in cat and any(c.startswith(cat + ".") for c in categories)):
+                    continue
+                if paper["id"] in seen_run_ids:
+                    continue
+                if paper["published"] < cutoff and not con.execute("SELECT 1 FROM papers WHERE id=?", (paper["id"],)).fetchone():
+                    continue
+                seen_run_ids.add(paper["id"])
+                batch.append({**paper, "authors": json.dumps(paper["authors"], ensure_ascii=False),
+                              "categories": " ".join(categories), "added": db.now_iso(), "source": "arxiv"})
+                if len(batch) >= 500:
+                    n += _upsert_batch(batch)
+                    batch = []
             n += _upsert_batch(batch)
-        log.info("ingested slice %s..%s, total %d", slice_start.date(), slice_end.date(), n)
-        slice_end = slice_start
+        finally:
+            con.close()
+        # Empty pages still advance via responseDate; failures above never advance this category.
+        next_stamp = max(max_stamp, getattr(records, "max_datestamp", ""), getattr(records, "response_date", "")[:10])
+        if next_stamp:
+            # A deliberately historical harvest must not skip the unrequested interval up to today.
+            if until_day:
+                next_stamp = min(next_stamp, until_day)
+            watermarks[cat] = max(watermarks.get(cat, ""), next_stamp)
+            db.kv_set("oai_watermarks", json.dumps(watermarks, sort_keys=True))
+        log.info("ingested OAI set %s from %s, total %d", cat, oai_from, n)
     return n

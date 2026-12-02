@@ -7,7 +7,12 @@ name: paperloom
 
 services:
   academate:
-    image: ${ACADEMATE_IMAGE:-academatepaper/server:local}
+    build:
+      context: .
+      dockerfile: academate.Dockerfile
+      args:
+        ACADEMATE_BASE_IMAGE: ${ACADEMATE_IMAGE:-academatepaper/server:local}
+    image: paperloom-academate:local
     container_name: paperloom-academate
     restart: unless-stopped
     stop_grace_period: 45s

@@ -1,14 +1,32 @@
 """Single-origin engine setup and control plane over AcadeMate's public v2 API."""
 from __future__ import annotations
 
+import ipaddress
+import socket
 import threading
+import time
+from urllib.parse import urlsplit
 
 import httpx
+from cryptography.exceptions import InvalidTag
 from pydantic import BaseModel, Field, SecretStr
 
-from . import bridge, config, db, reader, security
+from . import bridge, config, db, reader, security, taste
 
+SUPPORTED_ENGINE_PROVIDERS = ("openai_compatible", "openai", "deepseek", "glm")
 _ai_lock = threading.Lock()
+
+
+def _normalize_provider(provider: str) -> str:
+    normalized = provider.strip().lower()
+    return {"custom": "openai_compatible", "openrouter": "openai_compatible"}.get(normalized, normalized)
+
+
+def _engine_provider(provider: str) -> str:
+    normalized = _normalize_provider(provider)
+    if normalized not in SUPPORTED_ENGINE_PROVIDERS:
+        raise bridge.BridgeError("UNSUPPORTED_ENGINE_PROVIDER", "阅读引擎仅支持 OpenAI 兼容、OpenAI、DeepSeek 或 GLM。", 422)
+    return normalized
 
 
 class LlmCredentialIn(BaseModel):
@@ -50,6 +68,13 @@ class AiIn(BaseModel):
     judge_max_daily_calls: int | None = Field(default=None, ge=0, le=200)
     judge_allow_private_notes: bool | None = None
     judge_trusted_local_hosts: list[str] | None = None
+
+
+class AiTestIn(BaseModel):
+    provider: str | None = None
+    api_base: str | None = None
+    model: str | None = None
+    api_key: SecretStr | None = None
 
 
 class QuestionIn(BaseModel):
@@ -129,9 +154,15 @@ def overview() -> dict:
                 connection["setup"] = _checked(response)
         except (bridge.BridgeError, httpx.HTTPError, OSError):
             pass
+    warning = None
+    saved = (credential or {}).get("credential") or {}
+    if connection["bound"] and saved.get("configured") and settings and settings.get("llm_configured") is False:
+        warning = ("凭据已保存，但运行中的阅读引擎尚未启用该供应商。请运行 docker compose up -d --build "
+                   "重建支持 OpenAI 兼容接口的阅读引擎，或切换至 GLM / DeepSeek。")
     return {
         "connection": connection,
-        "ai": {"judge": _judge_config(), "engine_settings": settings, "engine_credential": credential},
+        "ai": {"judge": _judge_config(), "engine_settings": settings, "engine_credential": credential,
+               "supported_providers": list(SUPPORTED_ENGINE_PROVIDERS), "engine_status_warning": warning},
         "libraries": libs, "default_library_id": connection["library_id"],
         "selected_library_ids": connection["selected_library_ids"], "paper_map_questions": questions,
     }
@@ -145,6 +176,7 @@ def bootstrap(payload: BootstrapIn) -> dict:
     body["bootstrap_token"] = payload.bootstrap_token.get_secret_value()
     body["password"] = payload.password.get_secret_value()
     if payload.llm_credential:
+        payload.llm_credential.provider = _engine_provider(payload.llm_credential.provider)
         body["llm_credential"] = payload.llm_credential.model_dump()
         body["llm_credential"]["api_key"] = payload.llm_credential.api_key.get_secret_value()
     try:
@@ -165,10 +197,15 @@ def bootstrap(payload: BootstrapIn) -> dict:
 
 
 def update_ai(payload: AiIn) -> dict:
+    if payload.provider is not None:
+        payload.provider = (_engine_provider(payload.provider) if payload.sync_to_engine
+                            else _normalize_provider(payload.provider))
     with _ai_lock:
         cfg = config.load()
         judge = cfg["llm_judge"]
         if payload.sync_to_judge:
+            if payload.provider is not None:
+                judge["provider"] = payload.provider
             for key in ("api_base", "model", "api_key"):
                 value = getattr(payload, "judge_" + key)
                 if value is None:
@@ -212,6 +249,92 @@ def update_ai(payload: AiIn) -> dict:
             current["llm_judge"] = judge
             config.save(current)
     return overview()
+
+
+def _validate_ai_base(api_base: str, trusted_local_hosts: list[str]) -> None:
+    try:
+        parsed = urlsplit(api_base)
+        _ = parsed.port
+        valid = (parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username
+                 and not parsed.password and not parsed.query and not parsed.fragment)
+        local = taste._is_local_url(api_base, trusted_local_hosts)
+        if not local:
+            valid = valid and parsed.scheme == "https"
+            try:
+                valid = valid and ipaddress.ip_address(parsed.hostname or "").is_global
+            except ValueError:
+                pass  # DNS addresses are checked by the transport before sending credentials.
+        if valid:
+            return
+    except ValueError:
+        pass
+    raise bridge.BridgeError("INVALID_AI_API_BASE", "网关地址须为 HTTPS 或明确受信任的本地 HTTP 地址，且不能含账号、查询参数或片段。", 422)
+
+
+def _probe_ai(api_base: str, model: str, api_key: str, trusted_local_hosts: list[str]) -> httpx.Response:
+    """Small, replaceable transport; no redirects or vendor-specific parameters."""
+    if not taste._is_local_url(api_base, trusted_local_hosts):
+        parsed = urlsplit(api_base)
+        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+        if not addresses or any(not ipaddress.ip_address(addr[4][0]).is_global for addr in addresses):
+            raise bridge.BridgeError("INVALID_AI_API_BASE", "该地址指向未受信任的内部网络；请配置受信任的本地主机。", 422)
+    endpoint = api_base if api_base.endswith("/chat/completions") else api_base + "/chat/completions"
+    with httpx.Client(timeout=15.0, follow_redirects=False, trust_env=False) as client:
+        return client.post(endpoint, headers={"Authorization": f"Bearer {api_key}"}, json={
+            "model": model, "messages": [{"role": "user", "content": "Reply OK."}],
+            "max_tokens": 8, "stream": False,
+        })
+
+
+def test_ai(payload: AiTestIn) -> dict:
+    state = overview()["ai"]
+    settings = state["engine_settings"] or {}
+    saved = (state["engine_credential"] or {}).get("credential") or {}
+    judge = config.load()["llm_judge"]
+    provider = _engine_provider(payload.provider if payload.provider is not None else
+                                (judge.get("provider") if judge.get("api_base") or judge.get("api_key_enc") else saved.get("provider"))
+                                or "openai_compatible")
+    api_base = (payload.api_base if payload.api_base is not None else
+                judge.get("api_base") or saved.get("api_base") or "").strip().rstrip("/")
+    if not api_base and provider == "openai":
+        api_base = "https://api.openai.com/v1"
+    model = (payload.model if payload.model is not None else judge.get("model") or saved.get("model") or "").strip()
+    result = {"ok": False, "model": model, "api_base": api_base, "latency_ms": 0,
+              "detail": "请先配置模型和 API 密钥。", "engine_llm_configured": bool(settings.get("llm_configured")),
+              "engine_provider": settings.get("llm_provider") or saved.get("provider")}
+    if not api_base:
+        result["detail"] = "请先配置网关地址、模型和 API 密钥。"
+        return result
+    _validate_ai_base(api_base, judge.get("trusted_local_hosts") or [])
+    key = payload.api_key.get_secret_value().strip() if payload.api_key else ""
+    if not key and judge.get("api_key_enc"):
+        try:
+            key = security.decrypt_secret(judge["api_key_enc"], aad="llm_judge_key")
+        except (ValueError, InvalidTag):
+            result["detail"] = "无法解密已保存的密钥，请重新输入 API 密钥。"
+            return result
+    if not model or not key:
+        return result
+    started = time.monotonic()
+    try:
+        response = _probe_ai(api_base, model, key, judge.get("trusted_local_hosts") or [])
+        if response.is_success:
+            body = response.json()
+            content = body["choices"][0]["message"]["content"]
+            result.update(ok=isinstance(content, str) and bool(content.strip()), detail="网关连接成功。")
+            if not result["ok"]:
+                result["detail"] = "网关返回了空回复。"
+        else:
+            result["detail"] = f"网关返回 HTTP {response.status_code}；请检查地址、模型和密钥。"
+    except httpx.TimeoutException:
+        result["detail"] = "网关请求超时（15 秒），请检查网络或稍后重试。"
+    except (httpx.HTTPError, OSError):
+        result["detail"] = "无法连接网关，请检查地址和网络。"
+    except (ValueError, KeyError, IndexError, TypeError):
+        result["detail"] = "网关未返回有效的 Chat Completions 回复。"
+    finally:
+        result["latency_ms"] = round((time.monotonic() - started) * 1000)
+    return result
 
 
 def create_library(payload: LibraryIn) -> dict:

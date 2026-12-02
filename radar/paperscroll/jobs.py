@@ -45,10 +45,6 @@ def spawn_tracked(fn, name: str) -> threading.Thread:
     return t
 
 
-def _utc(s: str) -> datetime:
-    return datetime.fromisoformat(s.replace("Z", "+00:00"))
-
-
 def _claim_scheduled_run(
     job_name: str,
     bucket: str,
@@ -147,26 +143,15 @@ def run_pipeline(full: bool = False, *, scheduled_bucket: str | None = None) -> 
         now = datetime.now(UTC)
         STATUS.update(state="running", last_error=None)
 
-        synced_cats = set(json.loads(db.kv_get("synced_cats") or "[]"))
-        new_cats = [c for c in cats if c not in synced_cats]
-        old_cats = [c for c in cats if c in synced_cats]
-        con = db.connect()
-        try:
-            latest = con.execute("SELECT MAX(published) AS m FROM papers").fetchone()["m"]
-        finally:
-            con.close()
-
         STATUS["step"] = "arXiv"
 
         def prog(s):
             STATUS["ingest"] = s
 
-        if new_cats:
-            arxiv.ingest(new_cats, now - timedelta(days=window), now, progress=prog)
-            db.kv_set("synced_cats", json.dumps(sorted(synced_cats | set(new_cats))))
-        if old_cats:
-            since = (_utc(latest) - timedelta(days=3)) if (latest and not full) else now - timedelta(days=window)
-            arxiv.ingest(old_cats, since, now, progress=prog)
+        # Discovery freshness is independent of imported seed papers. OAI watermarks
+        # choose each category's metadata interval, including newly added categories.
+        arxiv.ingest(cats, now - timedelta(days=window), now, progress=prog, full=full, window_days=window)
+        db.kv_set("synced_cats", json.dumps(sorted(cats)))
 
         STATUS["step"] = "embedding"
         embed.embed_pending(_stop, STATUS)

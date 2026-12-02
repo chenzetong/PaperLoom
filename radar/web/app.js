@@ -29,13 +29,18 @@
       }
       if (!r.ok) {
         let detail = `HTTP ${r.status}`;
+        let code = null;
         try {
           const j = await r.json();
           if (Array.isArray(j.detail)) detail = j.detail.map((x) => x.msg || x.type).join("; ");
-          else detail = j.detail?.code || j.detail?.message || j.detail || j.error || detail;
+          else {
+            code = j.detail?.code || null;
+            detail = j.detail?.message || j.detail?.code || j.detail || j.error || detail;
+          }
         } catch {}
         const err = new Error(detail);
         err.status = r.status;
+        if (code) err.code = code;
         throw err;
       }
       if (r.status === 204) return null;

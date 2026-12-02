@@ -318,6 +318,8 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
             "indexed": len(INDEX.ids),
             "s2_enriched": enriched,
             "newest": newest,
+            "arxiv_backend": "oai-pmh",
+            "oai_watermarks": arxiv.oai_watermarks(),
             "job": jobs.STATUS,
             "categories": cfg["categories"],
             "window_days": cfg["window_days"],
@@ -761,6 +763,10 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
     @application.put("/api/engine/ai")
     def engine_ai(payload: engine.AiIn):
         return _call_reader(engine.update_ai, payload)
+
+    @application.post("/api/engine/ai/test")
+    def engine_ai_test(payload: engine.AiTestIn | None = None):
+        return _call_reader(engine.test_ai, payload or engine.AiTestIn())
 
     @application.post("/api/engine/translation-prompt/reset")
     def engine_reset_prompt():
