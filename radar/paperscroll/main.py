@@ -11,11 +11,27 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import arxiv, bridge, config, db, embed, figures, jobs, notify, rank, reader, security
+from . import (
+    arxiv,
+    bridge,
+    briefing,
+    config,
+    db,
+    embed,
+    engine,
+    figures,
+    jobs,
+    notify,
+    rank,
+    reader,
+    security,
+)
 from .embed import INDEX
 
 log = logging.getLogger("paperscroll")
@@ -129,6 +145,11 @@ class ReaderImportIn(BaseModel):
     force: bool = False
 
 
+class ReaderUpgradeIn(BaseModel):
+    version: str = Field(pattern=r"^v[1-9][0-9]*$")
+    force: bool = False
+
+
 class ReaderAnnotationCreateIn(BaseModel):
     block_id: str | None = None
     annotation_type: str = Field(default="ANNOTATION")
@@ -178,6 +199,8 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
         try:
             security.ensure_master_key()
             db.init()
+            if enable_background:
+                await asyncio.to_thread(bridge.maybe_auto_bind_from_env)
             jobs.start(enable_background=enable_background)
             yield
         finally:
@@ -187,6 +210,15 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
 
     application = FastAPI(title="PaperLoom Radar", version="0.2.0", lifespan=lifespan)
     application.add_middleware(security.SecurityMiddleware)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        if request.url.path.startswith("/api/engine/"):
+            # Missing/ill-typed fields can make Pydantic echo the whole body, including setup passwords and keys.
+            return JSONResponse({"detail": [
+                {k: e[k] for k in ("loc", "msg", "type")} for e in exc.errors()
+            ]}, status_code=422)
+        return await request_validation_exception_handler(request, exc)
 
     def web_version() -> str:
         m = max(
@@ -606,8 +638,8 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
             raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
 
     @application.get("/api/reader/desk")
-    def reader_desk(limit: int = 80):
-        return _call_reader(reader.reading_desk, limit=limit)
+    def reader_desk(limit: int = 80, q: str | None = None, library_id: str | None = None):
+        return _call_reader(reader.reading_desk, limit=limit, q=q, library_id=library_id)
 
     @application.post("/api/reader/import")
     def reader_import(payload: ReaderImportIn):
@@ -625,6 +657,14 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
             except Exception:
                 pass
         return doc
+
+    @application.get("/api/reader/papers/{paper_id}/versions")
+    def reader_versions(paper_id: str, check: bool = False):
+        return _call_reader(reader.get_versions, paper_id, check=check)
+
+    @application.post("/api/reader/papers/{paper_id}/upgrade")
+    def reader_upgrade(paper_id: str, payload: ReaderUpgradeIn):
+        return _call_reader(reader.upgrade, paper_id, version=payload.version, force=payload.force)
 
     @application.get("/api/reader/papers/{paper_id}/blocks")
     def reader_blocks(paper_id: str, after: str | None = None, limit: int = 100):
@@ -708,7 +748,68 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
         content, media_type, headers = _call_reader(reader.proxy_asset, paper_id, asset_path)
         return Response(content=content, media_type=media_type, headers=headers)
 
+    # ------------------------------------------------------------------ unified engine control plane
+
+    @application.get("/api/engine/overview")
+    def engine_overview():
+        return _call_reader(engine.overview)
+
+    @application.post("/api/engine/bootstrap")
+    def engine_bootstrap(payload: engine.BootstrapIn):
+        return _call_reader(engine.bootstrap, payload)
+
+    @application.put("/api/engine/ai")
+    def engine_ai(payload: engine.AiIn):
+        return _call_reader(engine.update_ai, payload)
+
+    @application.post("/api/engine/translation-prompt/reset")
+    def engine_reset_prompt():
+        return _call_reader(engine.request, "POST", "/api/v2/settings/translation-prompt/reset")
+
+    @application.post("/api/engine/paper-map-questions", status_code=201)
+    def engine_add_question(payload: engine.QuestionIn):
+        return _call_reader(engine.request, "POST", "/api/v2/settings/paper-map-questions", json_body=payload.model_dump())
+
+    @application.delete("/api/engine/paper-map-questions/{question_key}")
+    def engine_delete_question(question_key: str):
+        return _call_reader(engine.delete_question, question_key)
+
+    @application.get("/api/engine/libraries")
+    def engine_libraries():
+        return _call_reader(engine.libraries)
+
+    @application.post("/api/engine/libraries", status_code=201)
+    def engine_create_library(payload: engine.LibraryIn, response: Response):
+        data = _call_reader(engine.create_library, payload)
+        response.headers["ETag"] = f'"{data["revision"]}"'
+        return data
+
+    @application.patch("/api/engine/libraries/{library_id}")
+    def engine_rename_library(library_id: str, payload: engine.RenameLibraryIn, response: Response):
+        data = _call_reader(engine.rename_library, library_id, payload)
+        response.headers["ETag"] = f'"{data["revision"]}"'
+        return data
+
+    @application.delete("/api/engine/libraries/{library_id}/items/{item_id}", status_code=204)
+    def engine_delete_library_item(library_id: str, item_id: str):
+        _call_reader(engine.delete_library_item, library_id, item_id)
+        return Response(status_code=204)
+
     # ------------------------------------------------------------------ digest & notifications
+
+    @application.get("/api/briefing")
+    def unified_briefing(request: Request, tier: str | None = None, unread_only: bool = False,
+                         limit: int = 50, after_seq: int = 0):
+        policy = security.get_app_security_policy(request.app)
+        is_session = policy.mode == "trusted_loopback" or security.verify_session_token(
+            request.cookies.get(security.SESSION_COOKIE)
+        )
+        return _call_reader(briefing.list_briefing, tier=tier, unread_only=unread_only, limit=limit,
+                            after_seq=after_seq, include_private=is_session)
+
+    @application.get("/api/notify/deliveries")
+    def notify_deliveries(limit: int = 30):
+        return briefing.recent_deliveries(limit)
 
     @application.get("/api/digest/inbox")
     def digest_inbox(
@@ -949,6 +1050,7 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
     @application.get("/read")
     @application.get("/read/{target:path}")
     @application.get("/library")
+    @application.get("/briefing")
     @application.get("/settings")
     def spa_routes(target: str | None = None):
         return _serve_spa()

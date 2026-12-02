@@ -1,60 +1,43 @@
 # PaperLoom
 
-面向 **iOS（Safari PWA）+ macOS** 的一体化自托管科研发现与精读闭环应用：主页为 **发现页（`/`）**，内置统一编排风格的 **精读工作台（`/read`）与三栏论文精读室（`/read/{id}`）**、**书房（`/library`）** 与 **设置（`/settings`）**，全站共享同一套温润纸面/夜读印刷期刊视觉语言与单一登录鉴权边界。
+面向 **iOS（Safari PWA）+ macOS** 的一体化自托管科研产品：集 **个性化论文发现（`/`）**、**每日精选与雷达推送中心（`/briefing`）**、**统一精读文库与三栏精读室（`/read` & `/read/{id}`）** 以及 **四标签统一设置控制中心（`/settings`）** 于单一域名、单一登录边界与同一套暖纸面/夜读印刷期刊视觉体系之中。
 
-- **发现与品味引擎（演进自 [PaperScroll](https://github.com/yanggoumao2/paperscroll)，MIT）**：arXiv 每日抓取、Per-Anchor Z-score 双通道多兴趣 Taste、种子论文批量导入、可选 LLM Taste Judge 精排，以及分级主动推送（SSE 收件箱 / Safari PWA Web Push / Bark / Atom RSS / 可选 ntfy·Telegram·SMTP·飞书）。
-- **内嵌精读工作台（零侵入对接 [AcadeMate Paper Server](https://github.com/friskit-china/academate-paper-server) `/api/v2/*`，MIT）**：PaperLoom 后端内置同源精读 BFF（`paperscroll/reader.py`），在统一纸面/夜读界面中直接提供 **双语对照 / 原文 / 译文切换、目录大纲、公式与图件安全沙箱代理、论文理解图（Paper Map）、划词划线、批注与 AI 问答、参考文献检索**；未绑定引擎或后台预热编译期间也会自动呈现同风格本地速览与编译进度视图。
+## 四大核心模块与无缝闭环
+1. **发现主页（`/`）**：arXiv 每日抓取与 Per-Anchor Z-score 双通道多兴趣排序；顶部「今日脉搏条」即时联动未读精选简报与正在精读的论文，macOS 支持键盘快捷键（`j/k` 翻篇、`Enter` 进精读、`l/s` 喜欢收藏），iOS 支持整屏滑动流与下拉换一批。
+2. **精选简报与推送中心（`/briefing`）**：不再把推送藏在弹窗里，而是作为一级产品视图呈现每日 A 级精选、S 级雷达直击与精读论文新版提醒——每张简报卡片直接融合论文关键图、品味溯源、LLM 精排评语、实时精读就绪状态（理解图就绪/双语可精读/预热中/阅读进度）与投递状态，点击一键进入站内精读室或升级新版并迁移批注。
+3. **精读文库与三栏精读室（`/read` & `/read/{id}`）**：
+   - `/read` 整合「正在精读（按文集/关键词/状态筛选 + 新建文集 + 移除）」「发现收藏与 BibTeX/Markdown/CSV/JSON 导出」「品味批注墙」三大视图。
+   - `/read/{id}` 为三栏印刷期刊精读室（目录 / 双语·原文·译文正文 / 理解图·批注AI·参考文献），内置实时「品味闭环贡献条」、arXiv 新版本检测与跨版本批注迁移向导；划词划线、批注、AI 提问与真实阅读进度自动写回并实时校准发现流与每日精选。
+4. **统一设置与 AI/精读引擎控制中心（`/settings`）**：
+   - **品味与发现源**：多行课题兴趣槽、正负关键词、批量粘贴 arXiv ID/链接/BibTeX 导入种子论文、arXiv 类目与留存策略。
+   - **推送与每日简报**：刊发时间、勿扰时段、iOS/macOS Web Push、Bark / ntfy / Telegram / 飞书、私有 Atom RSS 与最近投递健康记录。
+   - **AI 与精读引擎**：一站式配置统一 AI 模型（同步下发至精读翻译/理解图/AI问答与发现精排 Taste Judge）、翻译提示词、理解图自定义问题库、预热配额、文集管理与首次激活引导——无需打开任何外部引擎前端。
+   - **外观、令牌与安全**：暖纸面/夜读灯主题、字号、卡片密度、只读 API 令牌管理与会话退出。
 
-## 统一界面与核心闭环
-1. **主页即发现（`/`）**：macOS 桌面端呈现居中期刊纵栏 + 键盘快捷键（`j/k` 翻篇、`Enter` 进精读、`l/s` 喜欢收藏），iOS 端保留整屏滑动流与下拉换一批；顶部提供「继续精读」快捷入口，每张卡片一键直达站内精读室，无需跳出到割裂的第三方前端。
-2. **站内精读工作台（`/read` & `/read/{id}`）**：
-   - `/read` 汇总已精读/预热论文进度、近期批注溯源、arXiv ID/链接一键导入，以及来自发现页的待精读清单。
-   - `/read/{id}` 为三栏印刷期刊精读室（桌面端：左侧目录 / 中间双语正文 / 右侧理解图·批注AI·文献；移动端：全屏沉浸正文 + 抽屉式目录与研读面板）。
-   - 在精读室内的划线、批注、AI 提问与真实滚动阅读进度会**实时写回 AcadeMate 并同步更新本地 Taste 锚点与 `progress_observed`**。
-3. **品味初始化与正向预热**：设置页支持多行独立课题槽、正负关键词、批量粘贴 **arXiv ID / 链接 / BibTeX** 导入种子论文，以及可选的 LLM Taste Judge 审稿宣言；显式送精读触发幂等导入并自动预热编译、全文双语翻译与理解图（带每日硬配额护栏）。
-4. **安全与隐私边界**：全站同源鉴权（`AUTH_MODE=authenticated` / `trusted_loopback`）、SVG/PDF 资产代理强制 `X-Content-Type-Options: nosniff` + 严格 `sandbox` CSP 隔离；全通道外部推送默认仅发公开摘要（`public_summary`）。
-
-## 运行方式（部署硬件无关）
-
-### 方式 A：直接运行 PaperLoom（任意 Linux / macOS）
-```bash
-cd radar
-uv sync
-# 本机回环模式（默认 AUTH_MODE=trusted_loopback，配合私有网/反代请切 authenticated）
-uv run python run.py
-```
-
-如需启用认证模式（非回环监听或经反向代理暴露时强制要求）：
-```bash
-export AUTH_MODE=authenticated
-export RADAR_PASSWORD_HASH="$(uv run python -c "from paperscroll.security import hash_password; print(hash_password('replace-with-strong-password'))")"
-export RADAR_PUBLIC_ORIGIN="https://feed.example.com"
-export ALLOWED_ORIGINS="https://feed.example.com"
-export TRUST_PROXY=true
-uv run python run.py
-```
-
-### 方式 B：Docker Compose 编排（PaperLoom + AcadeMate，可选 Caddy / ntfy）
+## 单域名部署（推荐 Docker Compose）
 ```bash
 cd deploy
 cp .env.example .env
-# 编辑 .env，填写 RADAR_PASSWORD_HASH、域名与 AcadeMate 配置
+# 编辑 .env：填写 RADAR_PASSWORD_HASH、单域名 RADAR_PUBLIC_ORIGIN/ALLOWED_ORIGINS
+# 可选填写 ACADEMATE_AUTO_PASSWORD 以实现启动自动连接内部精读引擎
 docker compose up -d --build
-# 若启用公网 Caddy 或自托管 ntfy：
-# cp Caddyfile.example Caddyfile   # 修改域名并确认 .env 中 ACADEMATE_HTTPS_ANY_HOST=false
-# docker compose --profile caddy --profile push up -d --build
+
+# 启用单域名 HTTPS（仅需暴露一个 paperloom.example.com）：
+cp Caddyfile.example Caddyfile
+docker compose --profile caddy up -d --build
 ```
-> 提示：由于精读界面已完整内置在 PaperLoom 中，部署时通常只需对外暴露 PaperLoom 单个入口，AcadeMate 仅在内部网络作为精读计算与存储引擎运行即可。
+- 内部精读引擎仅在 Docker 内网 `paperloom-net` 运行，无需对外暴露 8443/9443 端口；首次初始化与 AI 密钥配置均可直接在 PaperLoom `设置 → AI 与精读引擎` 中完成。
+- 如需单机直接运行后端（Linux / macOS）：
+```bash
+cd radar
+uv sync
+uv run python run.py
+```
 
-## 冷启动与备份
-- **冷启动导入 AcadeMate 历史库**：先在 PaperLoom 设置页绑定 AcadeMate 引擎；若服务正在运行，请通过 HTTP API 触发（遵守单进程写锁）：
-  ```bash
-  cd radar && uv run python ../deploy/scripts/cold_start.py --api-url http://127.0.0.1:8765
-  ```
-  或在停止服务后运行离线模式：`cd radar && uv run python ../deploy/scripts/cold_start.py`。
-- **WAL 安全备份**：运行 `PAPERLOOM_DATA=/path/to/data bash deploy/scripts/backup.sh /path/to/backups`（若通过环境变量 `PAPERLOOM_MASTER_KEY` 注入主密钥，请同步独立备份该密钥）。
-
-## 自动化测试
+## 冷启动、备份与测试
+- **冷启动同步**：`cd radar && uv run python ../deploy/scripts/cold_start.py --api-url http://127.0.0.1:8765`
+- **WAL 安全备份**：`PAPERLOOM_DATA=/path/to/data bash deploy/scripts/backup.sh /path/to/backups`
+- **全量校验**：
 ```bash
 cd radar
 uv sync --extra dev

@@ -682,7 +682,7 @@ class SecurityMiddleware(BaseHTTPMiddleware):
                 used_cookie = True
             elif method in {"GET", "HEAD"} and path == "/api/digest/feed.atom":
                 authorized = verify_api_token(bearer or query_tok, "feed:read")
-            elif method in {"GET", "HEAD"} and path in {"/api/digest/inbox", "/api/digest/events"}:
+            elif method in {"GET", "HEAD"} and path in {"/api/digest/inbox", "/api/digest/events", "/api/briefing"}:
                 authorized = verify_api_token(bearer or query_tok, "digest:read")
 
             if not authorized:

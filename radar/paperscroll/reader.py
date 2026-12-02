@@ -18,6 +18,8 @@ import time
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
+import httpx
+
 from . import arxiv, bridge, config, db, rank
 
 log = logging.getLogger("paperscroll.reader")
@@ -139,7 +141,14 @@ def _format_link_row(row: dict, cfg: dict | None = None) -> dict:
 
 # ------------------------------------------------------------------ Reading Desk
 
-def reading_desk(limit: int = 80) -> dict:
+def _library_ids(con, identity: str | None, item_id: str | None) -> list[str]:
+    return [r["library_id"] for r in con.execute(
+        "SELECT library_id FROM paper_link_libraries WHERE bound_identity=? AND library_item_id=? ORDER BY library_id",
+        (identity, item_id),
+    )]
+
+
+def reading_desk(limit: int = 80, *, q: str | None = None, library_id: str | None = None) -> dict:
     """Return the unified Deep Read desk: active AcadeMate papers, recent marginalia, and local saved fallback."""
     cfg = config.load()
     bstat = bridge.status()
@@ -147,20 +156,41 @@ def reading_desk(limit: int = 80) -> dict:
     items: list[dict] = []
     recent_anchors: list[dict] = []
     saved_fallback: list[dict] = []
+    if library_id is not None:
+        library_id = _validate_id(library_id, "library_id")
+    search = (q or "").strip().lower()
 
     con = db.connect()
     try:
+        taste_summary = {
+            "linked_papers": bstat["linked_papers"], "synced_anchors": bstat["synced_anchors"],
+            "ready_papers": con.execute(
+                "SELECT COUNT(*) FROM paper_links WHERE bound_identity=? "
+                "AND processing_stage IN ('READING_READY', 'SEMANTIC_READY', 'KNOWLEDGE_READY')", (ident,),
+            ).fetchone()[0],
+            "unread_briefings": con.execute("SELECT COUNT(*) FROM digest_items WHERE read_at IS NULL").fetchone()[0],
+        }
         if ident:
+            filters = ["pl.bound_identity=?"]
+            args: list = [ident]
+            if search:
+                filters.append("(instr(lower(COALESCE(p.title, '')), ?) > 0 "
+                               "OR instr(lower(COALESCE(p.authors, '')), ?) > 0 OR instr(lower(pl.arxiv_id), ?) > 0)")
+                args.extend([search] * 3)
+            if library_id:
+                filters.append("EXISTS (SELECT 1 FROM paper_link_libraries pll WHERE pll.bound_identity=pl.bound_identity "
+                               "AND pll.library_item_id=pl.library_item_id AND pll.library_id=?)")
+                args.append(library_id)
             rows = con.execute(
                 "SELECT pl.*, p.title, p.authors, p.published, p.venue, p.oa_venue, p.primary_cat, "
                 "       p.fig_state, p.tldr, p.citations, i.liked, i.saved, i.comment "
                 "FROM paper_links pl "
                 "LEFT JOIN papers p ON p.id = pl.arxiv_id "
                 "LEFT JOIN interactions i ON i.id = pl.arxiv_id "
-                "WHERE pl.bound_identity=? "
+                f"WHERE {' AND '.join(filters)} "
                 "ORDER BY pl.is_favorite DESC, COALESCE(pl.progress_updated_at, pl.updated_at) DESC "
                 "LIMIT ?",
-                (ident, max(1, min(200, limit))),
+                [*args, max(1, min(200, limit))],
             ).fetchall()
             for r in rows:
                 rd = dict(r)
@@ -172,6 +202,7 @@ def reading_desk(limit: int = 80) -> dict:
                     authors = []
                 info = _format_link_row(rd, cfg)
                 info.update({
+                    "library_ids": _library_ids(con, ident, rd["library_item_id"]),
                     "title": rd.get("title") or f"arXiv:{rd['arxiv_id']}",
                     "authors": authors,
                     "first_author": authors[0] if authors else "",
@@ -208,18 +239,23 @@ def reading_desk(limit: int = 80) -> dict:
                 })
 
         # Always provide up to 16 local saved/liked papers not yet in AcadeMate so users can open/send from Desk.
-        linked_arxiv = {it["arxiv_id"] for it in items}
+        linked_arxiv = {r["arxiv_id"] for r in con.execute(
+            "SELECT arxiv_id FROM paper_links WHERE bound_identity=?", (ident,),
+        )}
         srows = con.execute(
             "SELECT i.id FROM interactions i JOIN papers p ON p.id = i.id "
-            "WHERE (i.saved=1 OR i.liked=1) AND i.hidden=0 ORDER BY i.updated DESC LIMIT 24"
+            "WHERE (i.saved=1 OR i.liked=1) AND i.hidden=0 "
+            "AND (?='' OR instr(lower(p.title), ?) > 0 OR instr(lower(p.authors), ?) > 0 OR instr(lower(p.id), ?) > 0) "
+            "ORDER BY i.updated DESC LIMIT 24", [search] * 4,
         ).fetchall()
-        cand_ids = [r["id"] for r in srows if r["id"] not in linked_arxiv][:16]
+        cand_ids = [] if library_id else [r["id"] for r in srows if r["id"] not in linked_arxiv][:16]
     finally:
         con.close()
 
     if cand_ids:
         for c in rank.cards_for(cand_ids):
             saved_fallback.append({
+                "library_ids": [],
                 "arxiv_id": c["id"],
                 "version": c["version"],
                 "title": c["title"],
@@ -235,8 +271,16 @@ def reading_desk(limit: int = 80) -> dict:
                 "app_reader_url": f"/read/{c['id']}",
             })
 
+    libraries = []
+    if bstat["bound"]:
+        try:
+            libraries = bridge.list_libraries()
+        except (bridge.BridgeError, httpx.HTTPError):
+            pass
     return {
         "bridge": bstat,
+        "libraries": libraries,
+        "taste_summary": taste_summary,
         "items": items,
         "recent_anchors": recent_anchors,
         "saved_fallback": saved_fallback,
@@ -282,7 +326,7 @@ def import_and_open(source_text: str, *, force: bool = False) -> dict:
 
 # ------------------------------------------------------------------ Unified Document & Content
 
-def get_document(paper_or_arxiv_id: str) -> dict:
+def _get_document(paper_or_arxiv_id: str) -> dict:
     """Resolve an AcadeMate paper_id OR arXiv ID into a unified editorial reader document envelope."""
     raw = (paper_or_arxiv_id or "").strip()
     if not raw or "\x00" in raw or ".." in raw:
@@ -386,6 +430,73 @@ def get_document(paper_or_arxiv_id: str) -> dict:
         }
 
     raise bridge.BridgeError("PAPER_NOT_FOUND", "Paper not found locally or in AcadeMate", 404)
+
+
+def get_document(paper_or_arxiv_id: str) -> dict:
+    doc = _get_document(paper_or_arxiv_id)
+    identity = bridge.bound_identity()
+    link = _lookup_link(paper_or_arxiv_id)
+    aid = (link or {}).get("arxiv_id") or (doc.get("local_card") or {}).get("id")
+    if not aid:
+        aid = _VER_SUFFIX_RE.sub("", str((doc.get("paper") or {}).get("arxiv_id") or ""))
+    impact = {"anchor_count": 0, "highlight_count": 0, "comment_count": 0, "qa_count": 0,
+              "progress_observed": bool(link and link["progress_observed"]), "progress": link["progress"] if link else None}
+    editions = []
+    con = db.connect()
+    try:
+        for r in con.execute(
+            "SELECT kind, COUNT(*) n FROM taste_anchors WHERE bound_identity=? AND active=1 "
+            "AND (arxiv_id=? OR academate_paper_id=?) GROUP BY kind", (identity, aid, doc["target_id"]),
+        ):
+            impact["anchor_count"] += r["n"]
+            key = {"highlight": "highlight_count", "comment": "comment_count", "ai_question": "qa_count"}.get(r["kind"])
+            if key:
+                impact[key] += r["n"]
+        rows = con.execute("SELECT * FROM paper_links WHERE bound_identity=? AND arxiv_id=?", (identity, aid)).fetchall()
+        for row in sorted(rows, key=lambda r: bridge._version_num(r["arxiv_version"]), reverse=True):
+            pid = row["academate_paper_id"]
+            editions.append({"academate_paper_id": pid, "arxiv_version": row["arxiv_version"],
+                             "processing_stage": row["processing_stage"], "app_reader_url": f"/read/{pid}",
+                             "is_current": pid == doc["target_id"]})
+        doc["library_ids"] = _library_ids(con, identity, link["library_item_id"] if link else None)
+    finally:
+        con.close()
+    return {**doc, "taste_impact": impact, "editions": editions}
+
+
+def _require_paper_link(paper_id: str) -> dict:
+    pid = _validate_id(paper_id, "paper_id")
+    link = _lookup_link(pid)
+    if not link or link["academate_paper_id"] != pid:
+        raise bridge.BridgeError("PAPER_NOT_LINKED", "Paper is not linked to the current engine identity", 404)
+    return link
+
+
+def get_versions(paper_id: str, *, check: bool = False) -> dict:
+    link = _require_paper_link(paper_id)
+    con = db.connect()
+    try:
+        libs = _library_ids(con, bridge.bound_identity(), link["library_item_id"])
+    finally:
+        con.close()
+    lib = _validate_id(libs[0] if libs else config.load()["bridge"]["library_id"], "library_id")
+    iid = _validate_id(link["library_item_id"], "library_item_id")
+    r = bridge._api_request("GET", f"/api/v2/libraries/{lib}/items/{iid}/arxiv-versions",
+                            params={"check": str(check).lower()})
+    if r.status_code != 200:
+        _raise_upstream(r, "VERSIONS_FETCH_FAILED")
+    result = r.json()
+    return {**result, "current_version": link["arxiv_version"],
+            "has_update": bridge._version_num(result.get("latest_version")) > bridge._version_num(link["arxiv_version"])}
+
+
+def upgrade(paper_id: str, *, version: str, force: bool = False) -> dict:
+    link = _require_paper_link(paper_id)
+    if not re.fullmatch(r"v[1-9][0-9]*", version):
+        raise bridge.BridgeError("INVALID_VERSION", "Version must be v followed by a positive integer", 400)
+    result = bridge.send_to_academate(link["arxiv_id"], version=version, force=force)
+    return {**result, "source_paper_id": paper_id, "target_paper_id": result["paper_id"],
+            "app_reader_url": f"/read/{result['paper_id']}"}
 
 
 def get_blocks(paper_id: str, *, after: str | None = None, limit: int = 100) -> dict:

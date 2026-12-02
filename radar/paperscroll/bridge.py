@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
 import threading
@@ -570,6 +571,24 @@ def status() -> dict:
         "synced_anchors": anchors,
         "sync_cursor_present": bool(db.bridge_get("sync_cursor")),
     }
+
+
+def maybe_auto_bind_from_env() -> bool:
+    """One best-effort startup login. Passwords only live in the environment and request body."""
+    password = os.environ.get("ACADEMATE_AUTO_PASSWORD")
+    if not password:
+        return False
+    try:
+        current = status()
+        if current["bound"] or current["reauth_required"] or not current["api_origin"]:
+            return False
+        bind(username=os.environ.get("ACADEMATE_AUTO_USERNAME") or "admin", password=password,
+             api_origin=current["api_origin"])
+        return True
+    except Exception as ex:
+        # Exception text can contain HTTP bodies or the supplied password. Log only a safe error type.
+        log.warning("Startup engine binding failed (%s); configure the engine in Settings", type(ex).__name__)
+        return False
 
 
 def list_libraries() -> list[dict]:

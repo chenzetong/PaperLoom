@@ -1,5 +1,6 @@
-/* PaperLoom unified front end: Discover Home + Deep Read Workbench + Library + Settings.
- * Designed as one cohesive archival journal for macOS browsers & iOS Safari PWA. Zero build step. */
+/* PaperLoom Unified Application Shell, Router & Discover Home (/).
+ * Coordinates 4 cohesive product pillars: Discover (/), Briefing (/briefing),
+ * Deep Read & Library (/read & /read/:id), and Unified Settings (/settings). */
 (() => {
   "use strict";
   const $ = (s, el = document) => el.querySelector(s);
@@ -8,7 +9,7 @@
 
   const ls = {
     get(k, d) { try { const v = localStorage.getItem("pl." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-    set(k, v) { try { localStorage.setItem("pl." + k, JSON.stringify(v)); } catch { /* ignore */ } },
+    set(k, v) { try { localStorage.setItem("pl." + k, JSON.stringify(v)); } catch {} },
   };
 
   async function api(path, opts = {}) {
@@ -28,7 +29,11 @@
       }
       if (!r.ok) {
         let detail = `HTTP ${r.status}`;
-        try { const j = await r.json(); detail = j.detail?.code || j.detail?.message || j.detail || j.error || detail; } catch {}
+        try {
+          const j = await r.json();
+          if (Array.isArray(j.detail)) detail = j.detail.map((x) => x.msg || x.type).join("; ");
+          else detail = j.detail?.code || j.detail?.message || j.detail || j.error || detail;
+        } catch {}
         const err = new Error(detail);
         err.status = r.status;
         throw err;
@@ -47,7 +52,7 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const openUrl = (u) => { if (u) window.open(u, "_blank", "noopener"); };
 
-  // ---------------------------------------------------------------- theme + reading settings
+  // ---------------------------------------------------------------- theme + reading preferences
   const reading = { density: ls.get("density", "std"), font: ls.get("font", 16), theme: ls.get("theme", "auto") };
   function effectiveDark() {
     if (reading.theme === "night") return true;
@@ -59,9 +64,6 @@
     root.style.setProperty("--fs", reading.font + "px");
     root.dataset.density = reading.density;
     if (reading.theme === "auto") root.removeAttribute("data-theme"); else root.dataset.theme = reading.theme;
-    $$("#s-density button").forEach((b) => b.classList.toggle("on", b.dataset.v === reading.density));
-    $$("#s-theme button").forEach((b) => b.classList.toggle("on", b.dataset.v === reading.theme));
-    $("#s-font").value = reading.font;
     const tb = $("#btn-theme-quick");
     if (tb) {
       tb.innerHTML = effectiveDark()
@@ -73,10 +75,10 @@
     reading.theme = effectiveDark() ? "paper" : "night";
     ls.set("theme", reading.theme);
     applyReading();
-    toast(reading.theme === "night" ? "已切换至夜读模式" : "已切换至纸面模式", 1600);
+    toast(reading.theme === "night" ? "已切换至夜读灯" : "已切换至暖纸面", 1500);
   });
 
-  // ---------------------------------------------------------------- prefs UI
+  // ---------------------------------------------------------------- onboarding prefs helper
   const PREFS = [
     ["recency", "时间 · RECENCY", [["newest", "只看最新"], ["fresh", "偏新"], ["any", "不在乎新旧"]]],
     ["fit", "主题贴合 · FIT", [["strict", "严格"], ["balanced", "适中"], ["broad", "发散"]]],
@@ -86,7 +88,7 @@
   function renderPrefs(host, prefs) {
     host.innerHTML = PREFS.map(([k, name, opts]) => `
       <div class="pref"><span class="name">${name}</span>
-        <div class="seg" data-pref="${k}">${opts.map(([v, l]) => `<button data-v="${v}" class="${prefs[k] === v ? "on" : ""}">${l}</button>`).join("")}</div>
+        <div class="seg" data-pref="${k}">${opts.map(([v, l]) => `<button data-v="${v}" class="${(prefs || {})[k] === v ? "on" : ""}">${l}</button>`).join("")}</div>
       </div>`).join("");
     $$(".seg", host).forEach((seg) => seg.addEventListener("click", (e) => {
       const b = e.target.closest("button"); if (!b) return;
@@ -120,7 +122,7 @@
     counter.ids.push(id); ls.set("readcount", counter); renderCount(true);
   }
 
-  // ---------------------------------------------------------------- app state & router
+  // ---------------------------------------------------------------- app state & shared overlays
   const feedEl = $("#feed");
   const state = {
     view: "feed",
@@ -135,7 +137,6 @@
     authed: false,
   };
 
-  // ---------------------------------------------------------------- sheets & viewer (shared with reader.js)
   function openSheet(html) { $("#sheet-content").innerHTML = html; $("#sheet").classList.remove("hidden"); }
   const closeSheet = () => $("#sheet").classList.add("hidden");
   $(".sheet-backdrop").addEventListener("click", closeSheet);
@@ -143,6 +144,16 @@
   const viewer = $("#viewer");
   function openViewer(src) { if (!src) return; $("img", viewer).src = src; viewer.classList.remove("hidden", "zoom"); }
   viewer.addEventListener("click", (e) => { if (e.target.tagName === "IMG") viewer.classList.toggle("zoom"); else viewer.classList.add("hidden"); });
+
+  function setUnreadBadge(n) {
+    const val = n > 99 ? "99+" : String(n || 0);
+    for (const id of ["#nav-briefing-badge", "#tab-briefing-badge"]) {
+      const el = $(id);
+      if (!el) continue;
+      el.textContent = val;
+      el.classList.toggle("hidden", !n || n <= 0);
+    }
+  }
 
   // ---------------------------------------------------------------- offline event queue
   const pending = ls.get("pending", []);
@@ -158,83 +169,146 @@
     try {
       while (pending.length) {
         const ev = pending[0];
-        try {
-          await api("/api/event", { method: "POST", body: ev, timeout: 8000 });
-          pending.shift();
-          ls.set("pending", pending);
-        } catch (e) {
-          if (e && e.status === 401) break;
-          break;
-        }
+        try { await api("/api/event", { method: "POST", body: ev, timeout: 8000 }); pending.shift(); ls.set("pending", pending); }
+        catch { break; }
       }
     } finally { flushingPending = false; }
   }
   window.addEventListener("online", () => { flushPending(); });
 
-  // ---------------------------------------------------------------- resume strip (Discover -> Deep Read bridge)
-  async function refreshResumeStrip() {
+  // ---------------------------------------------------------------- Home Pulse Strip (Unified Briefing + Deep Read bridge)
+  async function refreshHomePulse() {
     try {
-      const data = await api("/api/reader/desk?limit=6", { timeout: 12000 });
-      state.bridgeBound = !!(data.bridge && data.bridge.bound);
-      const count = (data.items || []).length;
-      const badge = $("#nav-reader-count");
-      if (badge) {
-        badge.textContent = String(count);
-        badge.classList.toggle("hidden", count === 0);
-      }
-      const strip = $("#resume-strip");
-      if (!strip) return;
-      if (data.items && data.items.length) {
-        const top = data.items[0];
-        const pct = top.progress_observed && top.progress != null ? `${Math.round(top.progress * 100)}%` : (top.ready ? "可精读" : "预热中");
-        strip.innerHTML = `
-          <button class="resume-main" data-open-read="${esc(top.academate_paper_id)}">
-            <span class="resume-tag">继续精读</span>
-            <span class="resume-title" lang="en">${esc(top.title)}</span>
-            <span class="resume-meta">${esc(pct)}</span>
+      const [desk, brief] = await Promise.all([
+        api("/api/reader/desk?limit=4", { timeout: 12000 }),
+        api("/api/briefing?limit=3", { timeout: 12000 }).catch(() => null),
+      ]);
+      state.bridgeBound = !!(desk.bridge && desk.bridge.bound);
+      const linkedCount = desk.taste_summary?.linked_papers ?? (desk.items || []).length;
+      const rc = $("#nav-reader-count");
+      if (rc) { rc.textContent = String(linkedCount); rc.classList.toggle("hidden", linkedCount === 0); }
+      if (brief) setUnreadBadge(brief.unread || 0);
+
+      const pulse = $("#home-pulse");
+      if (!pulse) return;
+      const unreadItem = brief?.items?.find((x) => !x.read_at);
+      const topRead = (desk.items || [])[0];
+
+      if (unreadItem) {
+        pulse.innerHTML = `
+          <button class="pulse-item" data-go="/briefing">
+            <span class="pulse-tag">今日精选 · ${brief.unread} 未读</span>
+            <span class="pulse-title">${esc(unreadItem.title)}</span>
           </button>
-          <button class="resume-desk-btn" data-open-desk="1">全部精读 (${count}) →</button>`;
-        strip.classList.remove("hidden");
-        $("[data-open-read]", strip)?.addEventListener("click", (e) => {
-          navigate("/read/" + encodeURIComponent(e.currentTarget.dataset.openRead), { from: "feed" });
-        });
-        $("[data-open-desk]", strip)?.addEventListener("click", () => navigate("/read"));
+          <div class="pulse-acts">
+            ${topRead ? `<button class="btn xs subtle" data-go="/read/${encodeURIComponent(topRead.academate_paper_id)}">继续精读</button>` : ""}
+            <button class="btn xs accent" data-go="/briefing">查看简报 →</button>
+          </div>`;
+      } else if (topRead) {
+        const pct = topRead.progress_observed && topRead.progress != null ? `${Math.round(topRead.progress * 100)}%` : (topRead.ready ? "可精读" : "预热中");
+        pulse.innerHTML = `
+          <button class="pulse-item" data-go="/read/${encodeURIComponent(topRead.academate_paper_id)}">
+            <span class="pulse-tag sage">继续精读</span>
+            <span class="pulse-title" lang="en">${esc(topRead.title)}</span>
+            <span class="pulse-meta">${esc(pct)}</span>
+          </button>
+          <div class="pulse-acts">
+            <button class="btn xs subtle" data-go="/briefing">精选简报</button>
+            <button class="btn xs subtle" data-go="/read">精读文库 (${linkedCount}) →</button>
+          </div>`;
       } else {
-        strip.innerHTML = `
-          <button class="resume-main" data-open-desk="1">
-            <span class="resume-tag">精读工作台</span>
-            <span class="resume-title">双语对照 · 论文理解图 · 划线批注与 AI 问答</span>
+        pulse.innerHTML = `
+          <button class="pulse-item" data-go="/read">
+            <span class="pulse-tag sage">PaperLoom 闭环</span>
+            <span class="pulse-title">发现雷达 × 每日精选推送 × 双语精读与理解图</span>
           </button>
-          <button class="resume-desk-btn" data-open-desk="1">进入精读 →</button>`;
-        strip.classList.remove("hidden");
-        $$("[data-open-desk]", strip).forEach((b) => b.addEventListener("click", () => navigate("/read")));
+          <div class="pulse-acts">
+            <button class="btn xs subtle" data-go="/briefing">精选简报</button>
+            <button class="btn xs subtle" data-go="/read">精读文库 →</button>
+          </div>`;
       }
+      pulse.classList.remove("hidden");
+      $$("[data-go]", pulse).forEach((b) => b.addEventListener("click", () => navigate(b.dataset.go, { from: "feed" })));
       if (state.view === "feed") requestAnimationFrame(refitAll);
-    } catch { /* non-fatal */ }
+    } catch {}
   }
 
-  // Instantiate unified Deep Read module
+  // ---------------------------------------------------------------- Unified Deep Read opener (used by Feed, Briefing, Library)
+  async function openDeepReadById(arxivId, version = null, from = state.view, force = false, readd = false) {
+    if (!state.bridgeBound && !readd) {
+      navigate("/read/" + encodeURIComponent(arxivId), { from });
+      return null;
+    }
+    toast(readd ? "正在重新同步精读包…" : "正在导入并预热精读包…", 2600);
+    try {
+      const r = await api(`/api/bridge/send/${encodeURIComponent(arxivId)}`, {
+        method: "POST",
+        body: { version, force, readd },
+        timeout: 30000,
+      });
+      refreshHomePulse();
+      navigate("/read/" + encodeURIComponent(r.paper_id), { from });
+      return r;
+    } catch (e) {
+      if (e.status === 409 && e.message === "BUDGET_EXCEEDED") {
+        if (confirm("今日自动预热配额已达上限，仍要强制导入并预热这篇论文吗？")) {
+          return openDeepReadById(arxivId, version, from, true, readd);
+        }
+      } else if (e.status === 401 || e.message === "NOT_BOUND") {
+        state.bridgeBound = false;
+        navigate("/read/" + encodeURIComponent(arxivId), { from });
+      } else toast("进入精读失败：" + e.message);
+      return null;
+    }
+  }
+
+  async function openDeepRead(c, cardEl = null, force = false, readd = false) {
+    if (c.academate?.academate_paper_id && !force && !readd) {
+      navigate("/read/" + encodeURIComponent(c.academate.academate_paper_id), { from: state.view });
+      return;
+    }
+    const r = await openDeepReadById(c.id, c.version, state.view, force, readd);
+    if (r) {
+      c.academate = {
+        academate_paper_id: r.paper_id,
+        library_item_id: r.library_item_id,
+        arxiv_version: r.arxiv_version,
+        processing_stage: r.reconcile?.stage || "FETCHING",
+        app_reader_url: r.app_reader_url || `/read/${r.paper_id}`,
+        user_ann_count: 0,
+        map_ready: false,
+      };
+      if (cardEl) { cardEl.innerHTML = cardHTML(c, c._no); requestAnimationFrame(() => fitCard(cardEl)); }
+    }
+  }
+
+  // Instantiate unified feature modules
+  const briefingUI = window.createPaperLoomBriefing({
+    api, toast, esc, navigate, openViewer, setUnreadBadge, openDeepReadById, refreshHomePulse,
+  });
   const readerUI = window.createPaperLoomReader({
-    api,
-    toast,
-    esc,
-    openViewer,
-    openSheet,
-    closeSheet,
-    navigate,
-    sendEvent,
-    refreshResumeStrip,
-    openUrl,
+    api, toast, esc, openViewer, openSheet, closeSheet, navigate, sendEvent, refreshHomePulse, openUrl, openDetail, openDeepReadById,
+  });
+  const settingsUI = window.createPaperLoomSettings({
+    api, toast, esc, reading, applyReading, rerenderCards, refitAll, refreshFeed, navigate, refreshHomePulse,
+    getAuthMode: () => state.authMode,
   });
 
+  // ---------------------------------------------------------------- History SPA Router
   function parseRoute(pathname, search, hash) {
     const p = (pathname || "/").replace(/\/+$/, "") || "/";
-    if (hash === "#settings" || p === "/settings") return { view: "settings" };
-    if (p === "/library") return { view: "library" };
-    if (p === "/read") return { view: "reader", target: null };
-    if (p.startsWith("/read/")) return { view: "reader", target: decodeURIComponent(p.slice(6)) };
-    const pin = new URLSearchParams(search || "").get("p");
-    return { view: "feed", pin };
+    const sp = new URLSearchParams(search || "");
+    const h = (hash || "").replace(/^#/, "");
+    if (p === "/settings" || h === "settings") {
+      return { view: "settings", tab: ["taste", "push", "engine", "system"].includes(h) ? h : null };
+    }
+    if (p === "/briefing") return { view: "briefing" };
+    if (p === "/library") return { view: "reader", target: null, deskTab: "saved" };
+    if (p === "/read") return { view: "reader", target: null, deskTab: sp.get("tab") || "deep" };
+    if (p.startsWith("/read/")) {
+      return { view: "reader", target: decodeURIComponent(p.slice(6)), checkVersions: sp.get("check_versions") === "1" };
+    }
+    return { view: "feed", pin: sp.get("p") };
   }
 
   function applyRoute(route, opts = {}) {
@@ -249,28 +323,26 @@
     closeSheet();
 
     if (route.view === "feed") {
-      document.title = "PaperLoom · 发现与精读";
-      if (route.pin) {
-        state.pin = route.pin;
-        if (state.authed) refreshFeed();
-      } else if (state.authed && !state.cards.length) {
-        loadMore();
-      } else {
-        requestAnimationFrame(refitAll);
-      }
+      document.title = "PaperLoom · 发现 · 精选 · 精读";
+      if (route.pin) { state.pin = route.pin; if (state.authed) refreshFeed(); }
+      else if (state.authed && !state.cards.length) loadMore();
+      else requestAnimationFrame(refitAll);
+    } else if (route.view === "briefing") {
+      document.title = "PaperLoom · 精选简报";
+      briefingUI.load();
     } else if (route.view === "reader") {
       if (route.target) {
-        readerUI.openPaper(route.target, { from: opts.from || (prevView === "feed" ? "feed" : "desk") });
+        readerUI.openPaper(route.target, {
+          from: opts.from || (prevView === "feed" ? "feed" : prevView === "briefing" ? "briefing" : "desk"),
+          checkVersions: !!route.checkVersions,
+        });
       } else {
-        document.title = "PaperLoom · 精读工作台";
-        readerUI.openDesk();
+        document.title = "PaperLoom · 精读文库";
+        readerUI.openDesk({ tab: route.deskTab || "deep" });
       }
-    } else if (route.view === "library") {
-      document.title = "PaperLoom · 书房";
-      loadLibrary();
     } else if (route.view === "settings") {
       document.title = "PaperLoom · 设置";
-      loadSettings();
+      settingsUI.load(route.tab);
     }
   }
 
@@ -289,16 +361,38 @@
     applyRoute(parseRoute(location.pathname, location.search, location.hash), { from: e.state?.from || null });
   });
 
-  $("#brand-home").addEventListener("click", (e) => {
-    e.preventDefault();
-    navigate("/");
-  });
+  $("#brand-home").addEventListener("click", (e) => { e.preventDefault(); navigate("/"); });
   $$("[data-nav]").forEach((b) => b.addEventListener("click", () => {
-    const map = { feed: "/", reader: "/read", library: "/library", settings: "/settings" };
+    const map = { feed: "/", briefing: "/briefing", reader: "/read", settings: "/settings" };
     navigate(map[b.dataset.nav] || "/");
   }));
 
-  // ---------------------------------------------------------------- hyphenation & card HTML
+  // ---------------------------------------------------------------- Live Digest SSE
+  let inboxES = null;
+  let digestCursor = Number(ls.get("digest_cursor", 0)) || 0;
+  function updateDigestCursor(seq) {
+    const n = Number(seq) || 0;
+    if (n > digestCursor) { digestCursor = n; ls.set("digest_cursor", digestCursor); }
+  }
+  function connectDigestSSE() {
+    if (inboxES) { inboxES.close(); inboxES = null; }
+    try {
+      inboxES = new EventSource(`/api/digest/events?cursor=${encodeURIComponent(digestCursor)}`);
+      inboxES.addEventListener("digest", (ev) => {
+        if (ev.lastEventId) updateDigestCursor(ev.lastEventId);
+        try {
+          const d = JSON.parse(ev.data);
+          if (Array.isArray(d.items)) d.items.forEach((it) => updateDigestCursor(it.seq));
+          if (typeof d.unread === "number") setUnreadBadge(d.unread);
+          refreshHomePulse();
+          if (state.view === "briefing") briefingUI.load();
+        } catch {}
+      });
+      inboxES.onerror = () => { inboxES?.close(); inboxES = null; setTimeout(connectDigestSSE, 15000); };
+    } catch {}
+  }
+
+  // ---------------------------------------------------------------- Discover Feed Rendering & Gestures
   let hyph = (s) => s;
   try { if (window.createHyphenator && window.hyphenationPatternsEnUs) hyph = window.createHyphenator(window.hyphenationPatternsEnUs, { hyphenChar: "\u00AD", minWordLength: 6 }); } catch {}
   const hi = (s) => esc(hyph(s || "")).replace(/(?:(?:&gt;|[+~≈])?\d+(?:\.\d+)?\s?(?:%|×|x\b|-fold|\s?pp\b|\s?(?:percentage )?points\b))|\bstate-of-the-art\b|\bSOTA\b/gi, (m) => `<b class="num">${m}</b>`);
@@ -343,42 +437,32 @@
   }
 
   function cardHTML(c, idx) {
-    const d = reading.density;
-    const g = c.glance || {};
-    const authors = c.n_authors > 2
-      ? `${esc(c.first_author)} <i>…</i> ${esc(c.last_author)} <i>· ${c.n_authors} 人</i>`
-      : c.authors.map(esc).join(" <i>&amp;</i> ");
-    const venue = c.venue || (c.accepted ? "Accepted" : "");
-    const tier = tierText(c);
+    const d = reading.density, g = c.glance || {};
+    const authors = c.n_authors > 2 ? `${esc(c.first_author)} <i>…</i> ${esc(c.last_author)} <i>· ${c.n_authors} 人</i>` : c.authors.map(esc).join(" <i>&amp;</i> ");
+    const venue = c.venue || (c.accepted ? "Accepted" : ""), tier = tierText(c);
     const seal = venue ? `<div class="seal${c.fig ? "" : " inline"}">${esc(venue)}${tier ? `<small>${tier}</small>` : ""}</div>` : "";
-    let i = 0;
-    const r = () => `data-r style="--i:${i++}"`;
+    let i = 0; const r = () => `data-r style="--i:${i++}"`;
     const plate = c.fig ? `
-      <figure class="plate loading" ${r()}>
-        ${seal}
+      <figure class="plate loading" ${r()}>${seal}
         <div class="plate-frame" data-act="zoom"><img alt="Key figure" decoding="async" src="${esc(c.fig)}"
           onload="this.classList.add('ok');this.closest('.plate').classList.remove('loading');window.psFit(this.closest('.card'))"
           onerror="const k=this.closest('.card'),p=this.closest('.plate'),s=p.querySelector('.seal');if(s){s.classList.add('inline');p.after(s)}p.remove();window.psFit(k)"></div>
       </figure>` : (seal ? `<div ${r()}>${seal}</div>` : "");
-    const rows = [["问题", g.problem, "p"], ["方法", g.method, "m"], ["结果", g.result, "r"]]
-      .filter(([, t, k]) => t && (d !== "min" || k === "m"));
+    const rows = [["问题", g.problem, "p"], ["方法", g.method, "m"], ["结果", g.result, "r"]].filter(([, t, k]) => t && (d !== "min" || k === "m"));
     const glance = rows.length
       ? `<div class="glance" data-act="detail" ${r()}>${rows.map(([l, t, k]) => `<p class="g-row g-${k}" lang="en"><span class="rh">${l}</span>${hi(t)}</p>`).join("")}</div>`
       : `<p class="tldr" lang="en" data-act="detail" ${r()}>${hi(c.tldr)}</p>`;
     const used = new Set(Object.values(c.roles || {}));
     const rest = rows.length && d !== "min" ? (c.sents || []).filter((_, k) => !used.has(k)).join(" ") : "";
     const kinds = (g.kinds || []).map((k) => `<span class="kind">${esc(k)}</span>`).join("");
-    const why = whyHTML(c);
-    const facts = factsHTML(c);
+    const why = whyHTML(c), facts = factsHTML(c);
     return `
       <div class="card-body">
-        <div class="folio" ${r()}><span class="no">No.${String(idx).padStart(4, "0")}</span><span>${esc(c.primary)}</span>
-          <span class="grow"></span><span>${esc(c.published)}</span></div>
+        <div class="folio" ${r()}><span class="no">No.${String(idx).padStart(4, "0")}</span><span>${esc(c.primary)}</span><span class="grow"></span><span>${esc(c.published)}</span></div>
         ${g.name || kinds ? `<div class="kick" ${r()}>${g.name ? `<span class="name">${esc(g.name)}</span>` : ""}${kinds}</div>` : ""}
         <h2 lang="en" ${r()}>${esc(c.title)}</h2>
         ${why ? `<div class="why" ${r()}>${why}</div>` : ""}
-        ${plate}
-        ${glance}
+        ${plate}${glance}
         ${rest ? `<p class="rest" lang="en" data-act="detail"><span class="lbl">摘要其余</span>${hi(rest)}</p>` : ""}
         <div class="meta" ${r()}>
           ${d !== "min" ? `<div class="byline">${authors}${c.affiliations.length ? `<span class="affs"> · ${c.affiliations.slice(0, 2).map(esc).join(" · ")}</span>` : ""}</div>` : ""}
@@ -403,7 +487,6 @@
       <div class="sk" style="height:15px;width:96%;margin-top:6px"></div></article>`;
   }
 
-  // ---------------------------------------------------------------- fitCard layout
   const CLAMPS = [2, 3, 4, 5, 6, 8, 12, 40];
   let scrolling = false, scrollT = 0;
   const fitQueue = new Set();
@@ -411,10 +494,7 @@
     scrolling = true; clearTimeout(scrollT);
     scrollT = setTimeout(() => { scrolling = false; const q = [...fitQueue]; fitQueue.clear(); q.forEach(fitCard); }, 200);
   }, { passive: true });
-  function fits(body) {
-    const last = body.lastElementChild;
-    return !last || last.offsetTop + last.offsetHeight <= body.offsetTop + body.clientHeight + 1;
-  }
+  function fits(body) { const last = body.lastElementChild; return !last || last.offsetTop + last.offsetHeight <= body.offsetTop + body.clientHeight + 1; }
   function fitCard(el) {
     if (!el || !el.isConnected) return;
     if (scrolling) { fitQueue.add(el); return; }
@@ -425,16 +505,13 @@
     const facts = $(".facts", el), why = $(".why", el), h2 = $("h2", el);
     if (facts) facts.style.display = ""; if (why) why.style.display = ""; if (h2) h2.style.webkitLineClamp = "";
     if ($(".plate", el)) $(".plate", el).style.display = "";
-    const H = body.clientHeight;
-    const plate = $(".plate", el), img = plate && $("img", plate);
+    const H = body.clientHeight, plate = $(".plate", el), img = plate && $("img", plate);
     let fig = 0, figMin = 0;
     if (plate) {
       const W = plate.clientWidth;
       const natural = img && img.naturalWidth ? (W - 14) * img.naturalHeight / img.naturalWidth + 14 : H * 0.34;
-      fig = Math.min(natural, H * 0.4);
-      figMin = Math.min(natural, H * 0.24);
-      plate.style.height = fig + "px";
-      plate.classList.toggle("crop", natural > fig + 2);
+      fig = Math.min(natural, H * 0.4); figMin = Math.min(natural, H * 0.24);
+      plate.style.height = fig + "px"; plate.classList.toggle("crop", natural > fig + 2);
     }
     let n = CLAMPS.length - 1;
     for (; n > 0; n--) { set(CLAMPS[n]); if (fits(body)) break; }
@@ -458,14 +535,13 @@
       }
     }
     if (rest && fits(body)) {
-      rest.style.display = "-webkit-box";
-      let lines = 30; rest.style.webkitLineClamp = "30";
+      rest.style.display = "-webkit-box"; let lines = 30; rest.style.webkitLineClamp = "30";
       while (lines >= 2 && !fits(body)) { lines -= 1; rest.style.webkitLineClamp = String(lines); }
       if (lines < 2) rest.style.display = "none";
     }
   }
   window.psFit = fitCard;
-  const refitAll = () => $$(".card:not(.skeleton)", feedEl).forEach(fitCard);
+  function refitAll() { $$(".card:not(.skeleton)", feedEl).forEach(fitCard); }
   window.addEventListener("resize", () => { clearTimeout(refitAll._t); refitAll._t = setTimeout(refitAll, 120); });
 
   function appendCards(cards) {
@@ -473,21 +549,14 @@
     const frag = document.createDocumentFragment();
     for (const c of cards) {
       if (state.cards.some((x) => x.id === c.id)) continue;
-      state.cards.push(c);
-      c._no = ++state.serial;
+      state.cards.push(c); c._no = ++state.serial;
       const el = document.createElement("article");
-      el.className = "card"; el.dataset.id = c.id;
-      el.innerHTML = cardHTML(c, c._no);
-      frag.appendChild(el);
-      io.observe(el);
+      el.className = "card"; el.dataset.id = c.id; el.innerHTML = cardHTML(c, c._no);
+      frag.appendChild(el); io.observe(el);
     }
-    ls.set("serial", state.serial);
-    feedEl.appendChild(frag);
-    requestAnimationFrame(refitAll);
-    const first = $(".card", feedEl);
-    if (first && state.cards.length <= cards.length) first.classList.add("in");
+    ls.set("serial", state.serial); feedEl.appendChild(frag); requestAnimationFrame(refitAll);
+    const first = $(".card", feedEl); if (first && state.cards.length <= cards.length) first.classList.add("in");
   }
-
   function rerenderCards() {
     $$(".card:not(.skeleton)", feedEl).forEach((el) => {
       const c = state.cards.find((x) => x.id === el.dataset.id);
@@ -495,12 +564,7 @@
     });
     requestAnimationFrame(refitAll);
   }
-
-  function showMsg(html) {
-    const m = $("#feed-msg");
-    if (!html) { m.classList.add("hidden"); return; }
-    m.innerHTML = html; m.classList.remove("hidden");
-  }
+  function showMsg(html) { const m = $("#feed-msg"); if (!html) { m.classList.add("hidden"); return; } m.innerHTML = html; m.classList.remove("hidden"); }
 
   async function loadMore() {
     if (state.loading) return;
@@ -515,12 +579,9 @@
         const j = r.job || {};
         showMsg(r.indexed === 0
           ? `<div class="big">正在建库…</div><div class="small">${esc(j.step || "")} ${esc(j.ingest || "")} ${esc(j.embed || "")}</div><button class="btn ghost" id="retry">再试一次</button>`
-          : `<div class="big">这一期读完了</div><div class="small">在设置里放宽筛选或重置已看记录</div><button class="btn ghost" id="retry">再试一次</button>`);
+          : `<div class="big">这一期读完了</div><div class="small">可在「设置」放宽筛选、导入种子论文或重置已看记录</div><button class="btn ghost" id="retry">再试一次</button>`);
         $("#retry")?.addEventListener("click", () => { showMsg(""); loadMore(); });
-      } else {
-        showMsg("");
-        appendCards(r.cards);
-      }
+      } else { showMsg(""); appendCards(r.cards); }
     } catch (e) {
       $$(".card.skeleton", feedEl).forEach((x) => x.remove());
       if (e.message !== "AUTH_REQUIRED") toast("加载失败：" + e.message);
@@ -531,9 +592,7 @@
     for (const en of entries) {
       const id = en.target.dataset.id;
       if (en.isIntersecting && en.intersectionRatio > 0.6) {
-        leaveCurrent();
-        state.current = id; state.enterTs = Date.now();
-        en.target.classList.add("in");
+        leaveCurrent(); state.current = id; state.enterTs = Date.now(); en.target.classList.add("in");
         const idx = state.cards.findIndex((c) => c.id === id);
         if (idx >= state.cards.length - 3) loadMore();
       } else if (!en.isIntersecting) en.target.classList.remove("in");
@@ -549,13 +608,8 @@
   }
   document.addEventListener("visibilitychange", () => { if (document.hidden) leaveCurrent(); else if (state.current == null) state.enterTs = Date.now(); });
 
-  // Pull-to-refresh on mobile touch
-  let ptrStartY = 0, ptrPull = 0;
-  const ptrEl = $("#ptr");
-  feedEl.addEventListener("touchstart", (e) => {
-    if (feedEl.scrollTop <= 0 && e.touches.length === 1) ptrStartY = e.touches[0].clientY;
-    else ptrStartY = 0;
-  }, { passive: true });
+  let ptrStartY = 0, ptrPull = 0; const ptrEl = $("#ptr");
+  feedEl.addEventListener("touchstart", (e) => { ptrStartY = feedEl.scrollTop <= 0 && e.touches.length === 1 ? e.touches[0].clientY : 0; }, { passive: true });
   feedEl.addEventListener("touchmove", (e) => {
     if (!ptrStartY) return;
     const dy = e.touches[0].clientY - ptrStartY;
@@ -568,78 +622,23 @@
   }, { passive: true });
   feedEl.addEventListener("touchend", () => {
     if (!ptrStartY) return;
-    const trigger = ptrPull >= 54;
-    ptrStartY = 0; ptrPull = 0;
-    ptrEl.style.opacity = "0";
-    ptrEl.style.transform = "translate(-50%, -60px)";
-    ptrEl.classList.remove("ready");
+    const trigger = ptrPull >= 54; ptrStartY = 0; ptrPull = 0;
+    ptrEl.style.opacity = "0"; ptrEl.style.transform = "translate(-50%, -60px)"; ptrEl.classList.remove("ready");
     if (trigger) refreshFeed();
   });
 
-  // ---------------------------------------------------------------- Unified Deep Read Entry (inside PaperLoom!)
-  async function openDeepRead(c, cardEl = null, force = false, readd = false) {
-    if (c.academate && c.academate.academate_paper_id && !force && !readd) {
-      navigate("/read/" + encodeURIComponent(c.academate.academate_paper_id), { from: state.view });
-      return;
-    }
-    if (!state.bridgeBound && !readd) {
-      navigate("/read/" + encodeURIComponent(c.id), { from: state.view });
-      return;
-    }
-    toast(readd ? "正在重新入库并预热精读包…" : "正在导入并预热精读包…", 2600);
-    try {
-      const r = await api(`/api/bridge/send/${encodeURIComponent(c.id)}`, {
-        method: "POST",
-        body: { version: c.version, force, readd },
-        timeout: 30000,
-      });
-      c.academate = {
-        academate_paper_id: r.paper_id,
-        library_item_id: r.library_item_id,
-        arxiv_version: r.arxiv_version,
-        processing_stage: (r.reconcile && r.reconcile.stage) || "FETCHING",
-        reader_url: r.reader_url,
-        app_reader_url: r.app_reader_url || `/read/${r.paper_id}`,
-        user_ann_count: 0,
-        map_ready: false,
-      };
-      if (cardEl) { cardEl.innerHTML = cardHTML(c, c._no); requestAnimationFrame(() => fitCard(cardEl)); }
-      refreshResumeStrip();
-      navigate("/read/" + encodeURIComponent(r.paper_id), { from: state.view });
-    } catch (e) {
-      if (e.status === 409 && e.message === "BUDGET_EXCEEDED") {
-        if (confirm("今日自动预热配额已达上限，仍要强制导入并预热这篇论文吗？")) {
-          return openDeepRead(c, cardEl, true, readd);
-        }
-      } else if (e.status === 401 || e.message === "NOT_BOUND") {
-        state.bridgeBound = false;
-        navigate("/read/" + encodeURIComponent(c.id), { from: state.view });
-      } else {
-        toast("进入精读失败：" + e.message);
-      }
-    }
-  }
-
-  // ---------------------------------------------------------------- card clicks, double-tap & desktop keyboard
   let lastTap = { t: 0, x: 0, y: 0 };
   feedEl.addEventListener("click", (e) => {
     const el = e.target.closest(".card"); if (!el || el.classList.contains("skeleton")) return;
     const c = state.cards.find((x) => x.id === el.dataset.id);
-    const link = e.target.closest("[data-u]");
-    if (link) { openUrl(link.dataset.u); return; }
+    const link = e.target.closest("[data-u]"); if (link) { openUrl(link.dataset.u); return; }
     const b = e.target.closest("[data-act]");
-    const now = Date.now();
-    const dbl = now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40;
+    const now = Date.now(), dbl = now - lastTap.t < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40;
     lastTap = { t: now, x: e.clientX, y: e.clientY };
-    if (dbl && !(b && b.closest(".actions"))) {
-      clearTimeout(feedEl._zoomT);
-      if (!c.liked) act("like", c, $(".actions .like", el), el);
-      return;
-    }
+    if (dbl && !(b && b.closest(".actions"))) { clearTimeout(feedEl._zoomT); if (!c.liked) act("like", c, $(".actions .like", el), el); return; }
     if (!b) return;
     if (b.dataset.act === "zoom" || (b.dataset.act === "detail" && !b.closest(".actions"))) {
-      clearTimeout(feedEl._zoomT);
-      const k = b.dataset.act;
+      clearTimeout(feedEl._zoomT); const k = b.dataset.act;
       feedEl._zoomT = setTimeout(() => (k === "zoom" ? openViewer(c.fig) : openDetail(c)), 260);
       return;
     }
@@ -649,149 +648,39 @@
   function act(kind, c, btn, cardEl) {
     if (kind === "like" || kind === "save") {
       const key = kind === "like" ? "liked" : "saved";
-      c[key] = !c[key];
-      btn?.classList.toggle("on", c[key]);
+      c[key] = !c[key]; btn?.classList.toggle("on", c[key]);
       sendEvent(c.id, c[key] ? kind : "un" + kind);
-      toast(c[key] ? (kind === "like" ? "喜欢 · 会推荐更多类似的" : "已收进书房") : "已取消");
-    } else if (kind === "deep") {
-      openDeepRead(c, cardEl);
-    } else if (kind === "hide") {
-      c.hidden = true;
-      sendEvent(c.id, "hide");
-      toast("少推这类");
-      const next = cardEl?.nextElementSibling;
-      if (next) next.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
-    } else if (kind === "note") {
-      openNote(c, btn);
-    } else if (kind === "share") {
-      share(c);
-    } else if (kind === "detail") {
-      openDetail(c);
-    }
+      toast(c[key] ? (kind === "like" ? "喜欢 · 会推荐更多类似的" : "已收进精读文库") : "已取消");
+    } else if (kind === "deep") openDeepRead(c, cardEl);
+    else if (kind === "hide") {
+      c.hidden = true; sendEvent(c.id, "hide"); toast("少推这类");
+      const next = cardEl?.nextElementSibling; if (next) next.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
+    } else if (kind === "note") openNote(c, btn);
+    else if (kind === "share") share(c);
+    else if (kind === "detail") openDetail(c);
   }
 
   document.addEventListener("keydown", (e) => {
-    if (state.view !== "feed") return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const tag = (e.target && e.target.tagName) || "";
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
+    if (state.view !== "feed" || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes((e.target && e.target.tagName) || "")) return;
     if (!$("#sheet").classList.contains("hidden") || !$("#viewer").classList.contains("hidden") || !$("#login-overlay").classList.contains("hidden")) return;
-    const cards = $$(".card:not(.skeleton)", feedEl);
-    if (!cards.length) return;
+    const cards = $$(".card:not(.skeleton)", feedEl); if (!cards.length) return;
     const curIdx = Math.max(0, cards.findIndex((x) => x.dataset.id === state.current));
-    const curEl = cards[curIdx];
-    const c = state.cards.find((x) => x.id === curEl?.dataset.id);
-    if (e.key === "j" || e.key === "ArrowDown") {
-      e.preventDefault();
-      cards[Math.min(cards.length - 1, curIdx + 1)]?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
-    } else if (e.key === "k" || e.key === "ArrowUp") {
-      e.preventDefault();
-      cards[Math.max(0, curIdx - 1)]?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
-    } else if (e.key === "Enter" && c) {
-      e.preventDefault();
-      openDeepRead(c, curEl);
-    } else if (e.key === "l" && c) {
-      act("like", c, $(".actions .like", curEl), curEl);
-    } else if (e.key === "s" && c) {
-      act("save", c, $(".actions .save", curEl), curEl);
-    }
+    const curEl = cards[curIdx], c = state.cards.find((x) => x.id === curEl?.dataset.id);
+    if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); cards[Math.min(cards.length - 1, curIdx + 1)]?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" }); }
+    else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); cards[Math.max(0, curIdx - 1)]?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" }); }
+    else if (e.key === "Enter" && c) { e.preventDefault(); openDeepRead(c, curEl); }
+    else if (e.key === "l" && c) act("like", c, $(".actions .like", curEl), curEl);
+    else if (e.key === "s" && c) act("save", c, $(".actions .save", curEl), curEl);
   });
 
   async function refreshFeed() {
     const btn = $("#btn-refresh"); btn.classList.add("spin");
-    leaveCurrent();
-    state.cards = []; io.disconnect(); feedEl.scrollTop = 0; feedEl.innerHTML = "";
-    await loadMore();
-    btn.classList.remove("spin");
+    leaveCurrent(); state.cards = []; io.disconnect(); feedEl.scrollTop = 0; feedEl.innerHTML = "";
+    await loadMore(); btn.classList.remove("spin");
   }
   $("#btn-refresh").addEventListener("click", refreshFeed);
 
-  // ---------------------------------------------------------------- Inbox (SSE + Digest Drawer)
-  function setInboxBadge(n) {
-    const b = $("#inbox-badge");
-    if (!n || n <= 0) { b.classList.add("hidden"); return; }
-    b.textContent = n > 99 ? "99+" : String(n);
-    b.classList.remove("hidden");
-  }
-
-  async function openInbox() {
-    const data = await api("/api/digest/inbox?limit=40");
-    setInboxBadge(data.unread);
-    const rows = data.items.length
-      ? data.items.map((it) => `
-          <div class="inbox-item ${it.read_at ? "" : "unread"}" data-seq="${it.seq}">
-            <div class="in-head"><span class="in-tier">[${esc(it.tier)}] ${esc(it.reason_kind)}</span><span>${esc((it.created_at || "").slice(0, 16).replace("T", " "))}</span></div>
-            <div class="in-title">${esc(it.title)}</div>
-            <div class="in-sum">${esc(it.public_summary)}</div>
-            ${it.private_context ? `<div class="in-priv">${esc(it.private_context)}</div>` : ""}
-            <div class="btn-row">
-              ${it.action_url ? `<button class="btn xs subtle" data-open="${esc(it.action_url)}" data-seq="${it.seq}">查看</button>` : ""}
-              ${it.arxiv_id ? `<button class="btn xs accent" data-send-aid="${esc(it.arxiv_id)}" data-seq="${it.seq}">进入精读</button>` : ""}
-            </div>
-          </div>`).join("")
-      : `<div class="empty">收件箱暂无推送</div>`;
-    openSheet(`
-      <div class="kicker">Digest Inbox · 推送收件箱</div>
-      <div class="btn-row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
-        <h3 style="margin:0">精选与提醒</h3>
-        <button class="btn xs subtle" id="in-read-all">全部已读</button>
-      </div>
-      <div>${rows}</div>`);
-    $("#in-read-all")?.addEventListener("click", async () => {
-      await api("/api/digest/read-all", { method: "POST" });
-      setInboxBadge(0); closeSheet(); toast("已全部标为已读");
-    });
-    $$("#sheet-content [data-open]").forEach((b) => b.addEventListener("click", async () => {
-      await api(`/api/digest/${b.dataset.seq}/read`, { method: "POST" }).catch(() => {});
-      const u = b.dataset.open;
-      closeSheet();
-      if (u.startsWith("/p/")) navigate(`/?p=${encodeURIComponent(u.slice(3))}`);
-      else if (u.startsWith("/")) navigate(u);
-      else openUrl(u);
-    }));
-    $$("#sheet-content [data-send-aid]").forEach((b) => b.addEventListener("click", async () => {
-      await api(`/api/digest/${b.dataset.seq}/read`, { method: "POST" }).catch(() => {});
-      const aid = b.dataset.sendAid;
-      closeSheet();
-      if (state.bridgeBound) {
-        try {
-          const r = await api(`/api/bridge/send/${encodeURIComponent(aid)}`, { method: "POST", body: {} });
-          refreshResumeStrip();
-          navigate("/read/" + encodeURIComponent(r.paper_id), { from: state.view });
-        } catch (e) { toast("失败：" + e.message); }
-      } else {
-        navigate("/read/" + encodeURIComponent(aid), { from: state.view });
-      }
-    }));
-  }
-  $("#btn-inbox").addEventListener("click", () => openInbox().catch((e) => toast(e.message)));
-
-  let inboxES = null;
-  let digestCursor = Number(ls.get("digest_cursor", 0)) || 0;
-  function updateDigestCursor(seq) {
-    const n = Number(seq) || 0;
-    if (n > digestCursor) { digestCursor = n; ls.set("digest_cursor", digestCursor); }
-  }
-  function connectDigestSSE() {
-    if (inboxES) { inboxES.close(); inboxES = null; }
-    try {
-      inboxES = new EventSource(`/api/digest/events?cursor=${encodeURIComponent(digestCursor)}`);
-      inboxES.addEventListener("digest", (ev) => {
-        if (ev.lastEventId) updateDigestCursor(ev.lastEventId);
-        try {
-          const d = JSON.parse(ev.data);
-          if (Array.isArray(d.items)) d.items.forEach((it) => updateDigestCursor(it.seq));
-          if (typeof d.unread === "number") setInboxBadge(d.unread);
-        } catch {}
-      });
-      inboxES.onerror = () => {
-        inboxES?.close(); inboxES = null;
-        setTimeout(connectDigestSSE, 15000);
-      };
-    } catch {}
-  }
-
-  // ---------------------------------------------------------------- paper detail & note sheets
   function openDetail(c) {
     const roles = c.roles || {}, tag = {};
     for (const [k, v] of Object.entries(roles)) tag[v] = k[0];
@@ -820,14 +709,12 @@
 
   function openNote(c, btn) {
     openSheet(`<div class="kicker">Marginalia · 笔记</div><h3>${esc(c.title)}</h3>
-      <textarea id="note-text" rows="5" placeholder="写点想法，会同步影响品味模型">${esc(c.note)}</textarea>
-      <div class="btn-row" style="margin-top:12px"><button class="btn" id="note-save">保存</button><button class="btn ghost" id="note-cancel">取消</button></div>`);
+      <textarea id="note-text" rows="5" placeholder="写点想法，会同步影响发现流与每日推送">${esc(c.note)}</textarea>
+      <div class="btn-row" style="margin-top:12px"><button class="btn small accent" id="note-save">保存</button><button class="btn small subtle" id="note-cancel">取消</button></div>`);
     $("#note-cancel").onclick = closeSheet;
     $("#note-save").onclick = () => {
-      c.note = $("#note-text").value.trim();
-      sendEvent(c.id, "comment", { text: c.note });
-      btn?.classList.toggle("on", !!c.note);
-      closeSheet(); toast("笔记已保存");
+      c.note = $("#note-text").value.trim(); sendEvent(c.id, "comment", { text: c.note });
+      btn?.classList.toggle("on", !!c.note); closeSheet(); toast("笔记已保存");
     };
   }
 
@@ -839,266 +726,11 @@
     } catch {}
   }
 
-  // ---------------------------------------------------------------- library
-  let libKind = "like";
-  async function loadLibrary() {
-    const list = $("#lib-list"); list.innerHTML = '<div class="empty">翻书中…</div>';
-    try {
-      const r = await api(`/api/library?kind=${libKind}`);
-      if (!r.cards.length) { list.innerHTML = `<div class="empty">暂无记录</div>`; return; }
-      list.innerHTML = r.cards.map((c, i) => `
-        <div class="lib-item">
-          <div class="lib-item-main" data-detail-i="${i}">
-            <div class="t" lang="en"><span class="marks">${c.liked ? "♥" : ""}${c.saved ? "❘" : ""}</span>${esc(c.title)}</div>
-            <div class="s">${esc(c.first_author)}${c.n_authors > 1 ? " et al." : ""} · ${esc(c.published)} · ${esc(c.id)}${c.academate ? ` · 精读：${esc(c.academate.processing_stage || "已入库")}` : ""}</div>
-            ${c.note ? `<div class="n">${esc(c.note)}</div>` : ""}
-          </div>
-          <div class="lib-item-acts">
-            <button class="btn xs ${c.academate ? "accent" : "subtle"}" data-read-i="${i}">${c.academate ? "进入精读" : "阅读"}</button>
-          </div>
-        </div>`).join("");
-      $$("[data-detail-i]", list).forEach((el) => el.addEventListener("click", () => openDetail(r.cards[+el.dataset.detailI])));
-      $$("[data-read-i]", list).forEach((el) => el.addEventListener("click", () => openDeepRead(r.cards[+el.dataset.readI])));
-    } catch (e) { list.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
-  }
-  $("#lib-tabs").addEventListener("click", (e) => {
-    const b = e.target.closest("button"); if (!b) return;
-    libKind = b.dataset.k;
-    $$("#lib-tabs button").forEach((x) => x.classList.toggle("on", x === b));
-    loadLibrary();
-  });
-  $("#exp-go").addEventListener("click", async () => {
-    const kind = $("#exp-kind").value, fmt = $("#exp-fmt").value;
-    const r = await api(`/api/export?kind=${kind}&fmt=${fmt}`, { raw: true });
-    const text = await r.text();
-    const ext = { bibtex: "bib", md: "md", csv: "csv", json: "json" }[fmt];
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
-    a.download = `paperloom-${kind}-${today()}.${ext}`; a.click();
-  });
-
-  // ---------------------------------------------------------------- settings
-  let cats = [];
-  function renderBridgeStatus(b) {
-    state.bridgeBound = !!b.bound;
-    const el = $("#s-bridge-status");
-    const st = b.reauth_required ? "需重新绑定" : b.bound ? "已绑定" : "未绑定";
-    const bud = b.prewarm_budget || { used: 0, limit: 5 };
-    el.innerHTML = `状态：<b>${st}</b> · 已关联精读 ${b.linked_papers || 0} 篇 · 批注锚点 ${b.synced_anchors || 0} 条<br>`
-      + `今日预热配额：${bud.used} / ${bud.limit}`
-      + (b.family_expires_at ? ` · 会话到期 ${esc(b.family_expires_at.slice(0, 10))}` : "");
-    $("#b-api").value = b.api_origin || "";
-    $("#b-web").value = b.web_origin || "";
-    $("#b-pre-trans").checked = b.auto_prewarm_translation !== false;
-    $("#b-pre-map").checked = b.auto_prewarm_visual_map !== false;
-    $("#b-cap").value = b.max_prewarm_per_day ?? 5;
-  }
-
-  function renderPwaHint() {
-    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-    const standalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
-    const secure = window.isSecureContext;
-    const el = $("#n-pwa-hint");
-    if (!secure) {
-      el.textContent = "当前非可信 HTTPS 环境：Web Push 需通过受信任 HTTPS（如 Tailscale HTTPS / ACME）启用，但站内收件箱与 Bark 可直接使用。";
-    } else if (isIOS && !standalone) {
-      el.textContent = "iOS 提示：请先在 Safari 点击底部「分享 → 添加到主屏幕」，从桌面图标打开后即可开启原生 Web Push 弹窗。";
-    } else {
-      el.textContent = "当前浏览器支持 Web Push（载荷端到端加密，默认仅含公开摘要）。";
-    }
-  }
-
-  async function loadEndpoints() {
-    const data = await api("/api/notify/endpoints");
-    const box = $("#n-endpoints");
-    box.innerHTML = data.items.length
-      ? data.items.map((ep) => `
-          <div class="ep-row">
-            <div><b>${esc(ep.label)}</b> <small>${esc(ep.channel)} · ${esc(ep.tiers.join(","))}</small></div>
-            <button class="btn xs subtle" data-del-ep="${esc(ep.endpoint_id)}">删除</button>
-          </div>`).join("")
-      : `<div class="meta-line">尚未配置外部推送端点（站内 SSE 收件箱默认已启用）。</div>`;
-    $$("[data-del-ep]", box).forEach((b) => b.addEventListener("click", async () => {
-      await api(`/api/notify/endpoints/${encodeURIComponent(b.dataset.delEp)}`, { method: "DELETE" });
-      toast("已删除端点"); loadEndpoints();
-    }));
-  }
-
-  function renderJudgeConfig(j) {
-    if (!j) return;
-    $("#j-enabled").checked = !!j.enabled;
-    $("#j-base").value = j.api_base || "";
-    $("#j-model").value = j.model || "";
-    $("#j-key").value = "";
-    $("#j-key").placeholder = j.has_api_key ? "已配置 Key（留空不修改）" : "API Key（本地可留空）";
-    $("#j-cap").value = j.max_daily_calls ?? 30;
-    $("#j-cands").value = j.max_candidates ?? 25;
-    $("#j-local-hosts").value = (j.trusted_local_hosts || []).join(", ");
-    $("#j-allow-priv").checked = !!j.allow_private_notes_to_remote_llm;
-    $("#j-manifesto").value = j.manifesto || "";
-  }
-
-  async function loadSettings() {
-    renderPwaHint();
-    try {
-      const [p, s, jcfg] = await Promise.all([api("/api/profile"), api("/api/status"), api("/api/taste/judge")]);
-      $("#s-topic").value = p.topic || "";
-      $("#s-keywords").value = p.keywords || "";
-      $("#s-neg-keywords").value = p.negative_keywords || "";
-      renderPrefs($("#prefs"), p.prefs);
-      renderJudgeConfig(jcfg);
-      cats = s.categories.slice(); renderCats();
-      $("#s-window").value = String(s.window_days);
-      const j = s.job || {};
-      $("#s-status").innerHTML = `论文 ${s.papers.toLocaleString()} 篇 · 索引 ${s.indexed.toLocaleString()}（${esc(s.embed_generation?.gen_id || "")}）<br>`
-        + `最新 ${esc((s.newest || "—").slice(0, 10))} · 上次同步 ${esc(j.last_sync || "—")} · 每日精选 ${esc(s.digest_time)}`;
-      if (s.bridge) renderBridgeStatus(s.bridge);
-      $("#s-logout").classList.toggle("hidden", state.authMode !== "authenticated");
-      await loadEndpoints();
-    } catch (e) { if (e.message !== "AUTH_REQUIRED") $("#s-status").textContent = "加载失败：" + e.message; }
-  }
-
-  function renderCats() { $("#s-cats").innerHTML = cats.map((c, i) => `<span class="chip">${esc(c)}<button data-i="${i}">×</button></span>`).join(""); }
-  $("#s-cats").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { cats.splice(+b.dataset.i, 1); renderCats(); } });
-  $("#s-cat-add").addEventListener("keydown", (e) => { if (e.key !== "Enter") return; const v = e.target.value.trim(); if (v && !cats.includes(v)) cats.push(v); e.target.value = ""; renderCats(); });
-
-  $("#s-save-profile").addEventListener("click", async () => {
-    await api("/api/profile", { method: "PUT", body: { topic: $("#s-topic").value, keywords: $("#s-keywords").value, negative_keywords: $("#s-neg-keywords").value, prefs: readPrefs($("#prefs")) } });
-    toast("已更新品味画像"); refreshFeed(); navigate("/");
-  });
-
-  $("#seed-go").addEventListener("click", async () => {
-    const text = $("#seed-text").value.trim();
-    if (!text) { toast("请先粘贴至少一个 arXiv ID、链接或 BibTeX"); return; }
-    const btn = $("#seed-go"), out = $("#seed-out");
-    btn.disabled = true;
-    toast("正在从 arXiv 拉取并计算向量…", 3000);
-    try {
-      const r = await api("/api/taste/seed-papers", { method: "POST", body: { text, mark: $("#seed-mark").value }, timeout: 120000 });
-      out.innerHTML = `识别 <b>${r.requested}</b> 篇 · 成功入库/命中 <b>${r.found_ids.length}</b> 篇（新拉取 ${r.newly_fetched}，新编码 ${r.embedded}）`
-        + (r.missing_ids.length ? `<br>未在 arXiv 找到：${esc(r.missing_ids.join(", "))}` : "");
-      out.classList.remove("hidden");
-      if (r.found_ids.length) {
-        $("#seed-text").value = "";
-        toast(`已导入 ${r.found_ids.length} 篇种子论文并更新品味`);
-        loadSettings();
-      } else toast("未能从 arXiv 获取对应论文");
-    } catch (e) { toast("导入失败：" + e.message); }
-    finally { btn.disabled = false; }
-  });
-
-  $("#j-save").addEventListener("click", async () => {
-    const hosts = $("#j-local-hosts").value.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
-    const body = {
-      enabled: $("#j-enabled").checked,
-      api_base: $("#j-base").value.trim(),
-      model: $("#j-model").value.trim(),
-      max_daily_calls: +$("#j-cap").value,
-      max_candidates: +$("#j-cands").value,
-      trusted_local_hosts: hosts,
-      allow_private_notes_to_remote_llm: $("#j-allow-priv").checked,
-      manifesto: $("#j-manifesto").value,
-    };
-    const key = $("#j-key").value.trim();
-    if (key) body.api_key = key;
-    try { renderJudgeConfig(await api("/api/taste/judge", { method: "PUT", body })); toast("LLM Judge 配置已保存"); }
-    catch (e) { toast("保存失败：" + e.message); }
-  });
-
-  $("#b-bind").addEventListener("click", async () => {
-    const password = $("#b-pass").value;
-    if (!password) { toast("请输入 AcadeMate 密码"); return; }
-    try {
-      const b = await api("/api/bridge/bind", { method: "POST", body: { username: $("#b-user").value.trim() || null, password, api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim() } });
-      $("#b-pass").value = ""; renderBridgeStatus(b); refreshResumeStrip(); toast("已绑定 AcadeMate 精读引擎");
-    } catch (e) {
-      if (e.status === 409 && e.message === "REBIND_CONFIRMATION_REQUIRED") {
-        if (confirm("切换到不同 AcadeMate 账号会清空旧账号的同步批注与映射，确认继续吗？")) {
-          const b = await api("/api/bridge/bind", { method: "POST", body: { username: $("#b-user").value.trim() || null, password, api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim(), force_rebind: true } });
-          $("#b-pass").value = ""; renderBridgeStatus(b); refreshResumeStrip(); toast("已重新绑定");
-        }
-      } else toast("绑定失败：" + e.message);
-    }
-  });
-  $("#b-unbind").addEventListener("click", async () => {
-    const clear = confirm("是否同时清空本地缓存的 AcadeMate 批注锚点与映射？");
-    renderBridgeStatus(await api(`/api/bridge/unbind?clear_data=${clear}`, { method: "POST" }));
-    refreshResumeStrip(); toast("已解绑");
-  });
-  $("#b-sync").addEventListener("click", async () => {
-    try { await api("/api/bridge/sync?check_versions=true", { method: "POST" }); toast("已完成反向同步与版本检查"); loadSettings(); refreshResumeStrip(); }
-    catch (e) { toast("同步失败：" + e.message); }
-  });
-  $("#b-save-cfg").addEventListener("click", async () => {
-    try {
-      const b = await api("/api/bridge/config", { method: "PUT", body: {
-        api_origin: $("#b-api").value.trim(), web_origin: $("#b-web").value.trim(),
-        auto_prewarm_translation: $("#b-pre-trans").checked, auto_prewarm_visual_map: $("#b-pre-map").checked,
-        max_prewarm_per_day: +$("#b-cap").value,
-      } });
-      renderBridgeStatus(b); toast("预热策略已保存");
-    } catch (e) { toast("保存失败：" + e.message); }
-  });
-
-  function urlBase64ToUint8Array(base64String) {
-    const pad = "=".repeat((4 - (base64String.length % 4)) % 4);
-    const raw = atob((base64String + pad).replace(/-/g, "+").replace(/_/g, "/"));
-    return Uint8Array.from([...raw].map((ch) => ch.charCodeAt(0)));
-  }
-
-  $("#n-webpush").addEventListener("click", async () => {
-    if (!("serviceWorker" in navigator) || !("PushManager" in window)) { toast("当前浏览器不支持 Web Push（iOS 请先添加到主屏幕）"); return; }
-    try {
-      const perm = await Notification.requestPermission();
-      if (perm !== "granted") { toast("未授予通知权限"); return; }
-      const reg = await navigator.serviceWorker.register("/sw.js");
-      await navigator.serviceWorker.ready;
-      const { public_key } = await api("/api/notify/vapid");
-      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(public_key) });
-      await api("/api/notify/endpoints", { method: "POST", body: { channel: "webpush", label: navigator.platform || "Safari PWA", config: { subscription: sub.toJSON() }, tiers: ["S", "A", "SYSTEM"] } });
-      toast("当前设备 Web Push 已开启"); loadEndpoints();
-    } catch (e) { toast("开启失败：" + e.message); }
-  });
-  $("#n-add-bark").addEventListener("click", async () => {
-    const server_url = $("#n-bark-url").value.trim(), device_key = $("#n-bark-key").value.trim();
-    if (!server_url || !device_key) { toast("请填写 Bark 地址与 Device Key"); return; }
-    await api("/api/notify/endpoints", { method: "POST", body: { channel: "bark", label: "Bark", config: { server_url, device_key }, tiers: ["S", "A", "SYSTEM"] } });
-    $("#n-bark-key").value = ""; toast("Bark 端点已添加"); loadEndpoints();
-  });
-  $("#n-test").addEventListener("click", async () => { await api("/api/notify/test", { method: "POST" }); toast("已派发测试通知"); });
-  $("#n-run-digest").addEventListener("click", async () => { const r = await api("/api/digest/run-now", { method: "POST" }); toast(`已入队 S:${r.s_enqueued.length} / A:${r.a_enqueued.length}`); });
-  $("#n-gen-rss").addEventListener("click", async () => {
-    const t = await api("/api/auth/tokens", { method: "POST", body: { label: "Atom RSS", scope: "feed:read" } });
-    const out = $("#n-rss-out");
-    out.textContent = `${location.origin}/api/digest/feed.atom?token=${t.token}`;
-    out.classList.remove("hidden");
-    toast("已生成只读 RSS 链接（仅显示一次）");
-  });
-
-  $("#s-save-lib").addEventListener("click", async () => {
-    const body = { categories: cats, window_days: +$("#s-window").value };
-    const key = $("#s-s2key").value.trim(); if (key) body.s2_api_key = key;
-    const oak = $("#s-oakey").value.trim(); if (oak) body.openalex_api_key = oak;
-    await api("/api/config", { method: "PUT", body }); $("#s-s2key").value = ""; $("#s-oakey").value = "";
-    toast("已保存，后台开始同步"); loadSettings();
-  });
-  $("#s-sync").addEventListener("click", async () => { const r = await api("/api/sync", { method: "POST" }); toast(r.started ? "已开始同步" : "已经在同步了"); });
-  $("#s-reset-seen").addEventListener("click", async () => { await api("/api/reset_seen", { method: "POST" }); toast("已重置"); refreshFeed(); });
-  $("#s-logout").addEventListener("click", async () => {
-    await api("/api/auth/logout", { method: "POST" });
-    pending.length = 0; ls.set("pending", []); ls.set("digest_cursor", 0);
-    location.reload();
-  });
-  $("#s-density").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; reading.density = b.dataset.v; ls.set("density", reading.density); applyReading(); rerenderCards(); });
-  $("#s-theme").addEventListener("click", (e) => { const b = e.target.closest("button"); if (!b) return; reading.theme = b.dataset.v; ls.set("theme", reading.theme); applyReading(); });
-  $("#s-font").addEventListener("input", (e) => { reading.font = +e.target.value; ls.set("font", reading.font); applyReading(); requestAnimationFrame(refitAll); });
-
-  // ---------------------------------------------------------------- login + boot
+  // ---------------------------------------------------------------- Login & Boot
   async function doLogin() {
     try {
       await api("/api/auth/login", { method: "POST", body: { password: $("#l-pass").value } });
-      $("#l-pass").value = "";
-      $("#login-overlay").classList.add("hidden");
+      $("#l-pass").value = ""; $("#login-overlay").classList.add("hidden");
       await startAuthed();
     } catch { toast("密码错误"); }
   }
@@ -1110,12 +742,12 @@
     state.authed = true;
     await flushPending();
     const profile = await api("/api/profile", { timeout: 10000 });
-    api("/api/digest/inbox?limit=1").then((d) => {
-      setInboxBadge(d.unread);
+    api("/api/briefing?limit=1").then((d) => {
+      setUnreadBadge(d.unread || 0);
       if (d.latest_seq) updateDigestCursor(d.latest_seq);
     }).catch(() => {});
     connectDigestSSE();
-    refreshResumeStrip();
+    refreshHomePulse();
 
     const initialRoute = parseRoute(location.pathname, location.search, location.hash);
     if (profile && !profile.topic && initialRoute.view === "feed") {
@@ -1128,7 +760,7 @@
       $("#onboard").classList.remove("hidden");
       $("#o-go").onclick = async () => {
         const topic = $("#o-topic").value.trim();
-        if (!topic) { toast("先写至少一个研究方向"); return; }
+        if (!topic) return toast("先写至少一个研究方向");
         await api("/api/profile", { method: "PUT", body: { topic, keywords: $("#o-keywords").value, prefs: readPrefs($("#o-prefs")) } });
         $("#onboard").classList.add("hidden");
         applyRoute(initialRoute);
@@ -1146,9 +778,7 @@
       state.authMode = auth.mode;
       if (!auth.authenticated) { $("#login-overlay").classList.remove("hidden"); return; }
       await startAuthed();
-    } catch (e) {
-      toast("初始化失败：" + e.message);
-    }
+    } catch (e) { toast("初始化失败：" + e.message); }
   }
   boot();
 })();

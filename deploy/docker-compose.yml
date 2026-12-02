@@ -1,7 +1,7 @@
-# Hardware-agnostic Docker Compose orchestration for PaperLoom (Radar + AcadeMate).
+# PaperLoom: one public origin, with the reading engine on the internal network.
 # Optional profiles:
 #   --profile caddy   : reverse proxy with ACME / TLS termination for public/LAN hosts
-#                       (copy Caddyfile.example -> Caddyfile first, and set ACADEMATE_HTTPS_ANY_HOST=false)
+#                       (copy Caddyfile.example -> Caddyfile first)
 #   --profile push    : self-hosted ntfy notification broker
 name: paperloom
 
@@ -11,16 +11,16 @@ services:
     container_name: paperloom-academate
     restart: unless-stopped
     stop_grace_period: 45s
-    ports:
-      - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_WEB_PORT:-8443}:${ACADEMATE_WEB_PORT:-8443}"
-      - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_API_PORT:-9443}:${ACADEMATE_API_PORT:-9443}"
+    # Optional local engine debugging; normal setup and reading use PaperLoom Settings/Reader.
+    # ports:
+    #   - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_WEB_PORT:-8443}:${ACADEMATE_WEB_PORT:-8443}"
+    #   - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_API_PORT:-9443}:${ACADEMATE_API_PORT:-9443}"
     environment:
-      WEB_PUBLIC_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://127.0.0.1:8443}"
-      SERVER_HTTPS_API_ORIGIN: "${ACADEMATE_PUBLIC_API_ORIGIN:-https://127.0.0.1:9443}"
+      WEB_PUBLIC_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://academate:8443}"
+      SERVER_HTTPS_API_ORIGIN: "${ACADEMATE_PUBLIC_API_ORIGIN:-https://academate:9443}"
       SERVER_HTTPS_WEB_ALIASES: "https://academate:${ACADEMATE_WEB_PORT:-8443}"
       SERVER_HTTPS_API_ALIASES: "https://academate:${ACADEMATE_API_PORT:-9443}"
-      # Keep true for direct distinct-port access (8443/9443); set false when behind outer Caddy on shared port 443.
-      SERVER_HTTPS_ANY_HOST: "${ACADEMATE_HTTPS_ANY_HOST:-true}"
+      SERVER_HTTPS_ANY_HOST: "${ACADEMATE_HTTPS_ANY_HOST:-false}"
     volumes:
       - academate-data:/data
     networks:
@@ -49,8 +49,10 @@ services:
       PAPERLOOM_MASTER_KEY: "${PAPERLOOM_MASTER_KEY:-}"
       TZ: "${TZ:-Asia/Shanghai}"
       ACADEMATE_API_ORIGIN: "https://academate:${ACADEMATE_API_PORT:-9443}"
-      ACADEMATE_WEB_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://127.0.0.1:8443}"
+      ACADEMATE_WEB_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://academate:8443}"
       ACADEMATE_CA_BUNDLE: "/academate-data/https/caddy/pki/authorities/local/root.crt"
+      ACADEMATE_AUTO_USERNAME: "${ACADEMATE_AUTO_USERNAME:-admin}"
+      ACADEMATE_AUTO_PASSWORD: "${ACADEMATE_AUTO_PASSWORD:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       NO_PROXY: "academate,ntfy,localhost,127.0.0.1,::1"

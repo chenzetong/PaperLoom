@@ -1,33 +1,19 @@
-# Dedicated origins (no /radar subpath stripping).
-# Usage:
-#   cp Caddyfile.example Caddyfile
-#   # Replace example.com with your domains, and in .env set:
-#   #   RADAR_PUBLIC_ORIGIN=https://feed.example.com
-#   #   ALLOWED_ORIGINS=https://feed.example.com
-#   #   ACADEMATE_WEB_ORIGIN=https://read.example.com
-#   #   ACADEMATE_PUBLIC_API_ORIGIN=https://api.example.com
-#   #   ACADEMATE_HTTPS_ANY_HOST=false
-#   docker compose --profile caddy up -d --build
-
-feed.example.com {
+# Single PaperLoom origin: discovery, briefing, reading and settings.
+# Copy to Caddyfile, replace the domain, and set RADAR_PUBLIC_ORIGIN and
+# ALLOWED_ORIGINS to https://paperloom.example.com in .env.
+# Run: docker compose --profile caddy up -d --build
+paperloom.example.com {
     reverse_proxy radar:8765 {
         flush_interval -1
     }
 }
 
-read.example.com {
-    reverse_proxy https://academate:8443 {
-        transport http {
-            tls_trusted_ca_certs /academate-data/https/caddy/pki/authorities/local/root.crt
-        }
-    }
-}
-
-api.example.com {
-    reverse_proxy https://academate:9443 {
-        flush_interval -1
-        transport http {
-            tls_trusted_ca_certs /academate-data/https/caddy/pki/authorities/local/root.crt
-        }
-    }
-}
+# Optional direct engine debugging only. Normal product use stays on PaperLoom.
+# Update the engine's public origins in .env if enabling separate debug domains.
+# engine-debug.example.com {
+#     reverse_proxy https://academate:8443 {
+#         transport http {
+#             tls_trusted_ca_certs /academate-data/https/caddy/pki/authorities/local/root.crt
+#         }
+#     }
+# }

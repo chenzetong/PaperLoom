@@ -36,16 +36,20 @@ def _bind_mock(mock: MockAcadeMateServer) -> None:
 def test_spa_routes_serve_unified_shell(isolated_env):
     app = main.create_app(enable_background=False)
     with TestClient(app) as cli:
-        for path in ("/", "/read", "/read/p-2611.42424-v1", "/read/2611.42424", "/library", "/settings"):
+        for path in ("/", "/briefing", "/read", "/read/p-2611.42424-v1", "/read/2611.42424", "/library", "/settings"):
             r = cli.get(path)
             assert r.status_code == 200, path
             assert "text/html" in r.headers["content-type"]
             assert r.headers.get("cache-control") == "no-cache"
             assert "/style.css" in r.text
+            assert "/briefing.js" in r.text
             assert "/reader.js" in r.text
+            assert "/settings.js" in r.text
             assert "/app.js" in r.text
             assert 'id="view-feed"' in r.text
+            assert 'id="view-briefing"' in r.text
             assert 'id="view-reader"' in r.text
+            assert 'id="view-settings"' in r.text
 
 
 def test_unbound_reading_desk_and_local_preview_fallback(isolated_env):

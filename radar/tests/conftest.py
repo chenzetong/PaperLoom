@@ -42,6 +42,9 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("TRUST_PROXY", raising=False)
     monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
     monkeypatch.delenv("PAPERLOOM_MASTER_KEY", raising=False)
+    for name in ("ACADEMATE_AUTO_USERNAME", "ACADEMATE_AUTO_PASSWORD", "ACADEMATE_API_ORIGIN",
+                 "ACADEMATE_WEB_ORIGIN", "ACADEMATE_CA_BUNDLE"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TZ", "Asia/Shanghai")
 
     config.refresh_paths()

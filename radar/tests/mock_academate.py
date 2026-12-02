@@ -38,7 +38,7 @@ class MockAcadeMateServer:
         self.refresh_tokens: dict[str, dict] = {}
 
         self.libraries: dict[str, dict] = {
-            "lib-default": {"id": "lib-default", "name": "Default", "is_default": True},
+            "lib-default": self._library("lib-default", "Default", True),
         }
         self.papers: dict[str, dict] = {}
         self.items: dict[str, dict] = {}
@@ -59,6 +59,16 @@ class MockAcadeMateServer:
         self.retained_after: int = 0
 
         self.automatic_translation_enabled: bool = False
+        self.automatic_ai_repair_enabled: bool = True
+        self.default_translation_prompt = "Translate this research paper faithfully, preserving its technical terminology and mathematical notation."
+        self.translation_system_prompt = self.default_translation_prompt
+        self.paper_map_questions: list[dict] = []
+        self.credential: dict | None = None
+        self.owner_required = False
+        self.setup_state_version = 0
+        self.allowed_installation_modes = ["SINGLE_USER"]
+        self.installation_mode: str | None = None
+        self.bootstrap_token = "bootstrap-test-proof"
         self.translation_configured: bool = True
         self.map_configured: bool = True
         self.fail_next_refresh_network: bool = False
@@ -72,9 +82,31 @@ class MockAcadeMateServer:
     def _iso(self, dt: datetime | None = None) -> str:
         return (dt or datetime.now(UTC)).isoformat().replace("+00:00", "Z")
 
+    def _library(self, lib_id: str, name: str, is_default: bool) -> dict:
+        return {"id": lib_id, "name": name, "is_default": is_default, "workspace_id": self.workspace_id,
+                "revision": 1, "permissions": {"read": True, "import": True, "manage": True, "remove": True}}
+
     def add_library(self, lib_id: str, name: str = "Extra", is_default: bool = False) -> None:
-        self.libraries[lib_id] = {"id": lib_id, "name": name, "is_default": is_default}
+        self.libraries[lib_id] = self._library(lib_id, name, is_default)
         self.lib_entries.setdefault(lib_id, [])
+
+    def _write_credential(self, body: dict) -> dict:
+        self.credential = {
+            "id": "credential-default", "provider": body["provider"], "api_base": body.get("api_base"),
+            "model": body.get("model"), "configured": True, "masked_suffix": body["api_key"][-4:],
+            "requires_reentry": False, "updated_at": self._iso(),
+        }
+        return self.credential
+
+    def _check_revision(self, req: httpx.Request, lib: dict) -> httpx.Response | None:
+        value = req.headers.get("if-match")
+        if value is None:
+            return httpx.Response(428, json={"code": "IF_MATCH_REQUIRED"})
+        if not value.startswith('"') or not value.endswith('"') or not value[1:-1].isdigit():
+            return httpx.Response(422, json={"code": "IF_MATCH_INVALID"})
+        if int(value[1:-1]) != lib["revision"]:
+            return httpx.Response(409, json={"code": "REVISION_CONFLICT"})
+        return None
 
     def append_change(self, rtype: str, rid: str, ctype: str = "update", revision: int | None = None) -> int:
         seq = len(self.changes) + 1
@@ -182,16 +214,46 @@ class MockAcadeMateServer:
                 "host": req.url.host,
                 "port": req.url.port,
                 "authorization": req.headers.get("authorization"),
+                "if_match": req.headers.get("if-match"),
                 "query": qs,
             }
         )
 
         # Mirror v2_auth.py:383: anonymous auth endpoints MUST reject Authorization and Cookie headers!
-        if path in ("/api/v2/auth/sessions", "/api/v2/auth/refresh"):
+        if path in ("/api/v2/auth/sessions", "/api/v2/auth/refresh", "/api/v2/setup/status", "/api/v2/setup/owner"):
             if req.headers.get("authorization") is not None:
                 return httpx.Response(401, json={"code": "UNEXPECTED_AUTHORIZATION"})
             if req.headers.get("cookie") is not None:
                 return httpx.Response(401, json={"code": "INVALID_COOKIE_TRANSPORT"})
+
+        if method == "GET" and path == "/api/v2/setup/status":
+            return httpx.Response(200, json={
+                "setup_state": "AWAITING_OWNER" if self.owner_required else "READY",
+                "state_version": self.setup_state_version, "installation_mode": self.installation_mode,
+                "allowed_installation_modes": self.allowed_installation_modes,
+                "owner_required": self.owner_required, "mutations_open": self.owner_required,
+                "external_toolchain": None,
+            })
+
+        if method == "POST" and path == "/api/v2/setup/owner":
+            body = json.loads(req.content or b"{}")
+            if body.get("bootstrap_token") != self.bootstrap_token:
+                return httpx.Response(401, json={"detail": "The setup proof is invalid."})
+            if not self.owner_required:
+                return httpx.Response(423, json={"detail": "Setup is closed."})
+            if body.get("expected_state_version") != self.setup_state_version:
+                return httpx.Response(409, json={"detail": "Setup state version changed."})
+            if body.get("installation_mode") not in self.allowed_installation_modes or not body.get("password"):
+                return httpx.Response(422, json={"detail": "Invalid owner input."})
+            self.password = body["password"]
+            self.installation_mode = body["installation_mode"]
+            self.owner_required = False
+            self.setup_state_version += 1
+            credential = body.get("llm_credential")
+            metadata = self._write_credential(credential) if credential else None
+            return httpx.Response(200, json={"setup_state": "VERIFYING_RUNTIME", "state_version": self.setup_state_version,
+                                           "installation_mode": self.installation_mode, "replayed": False,
+                                           "llm_credential": metadata})
 
         if method == "POST" and path == "/api/v2/auth/sessions":
             body = json.loads(req.content or b"{}")
@@ -261,11 +323,99 @@ class MockAcadeMateServer:
                     "automatic_translation_enabled": self.automatic_translation_enabled,
                     "translation_configured": self.translation_configured,
                     "llm_configured": True,
+                    "environment": "test", "storage_backend": "local",
+                    "llm_provider": (self.credential or {}).get("provider"),
+                    "llm_model": (self.credential or {}).get("model"),
+                    "repair_render_reasoning_effort": "medium", "translation_target_language": "zh",
+                    "translation_max_attempts": 3, "qa_configured": True, "qa_max_attempts": 3,
+                    "translation_system_prompt": self.translation_system_prompt,
+                    "automatic_ai_repair_enabled": self.automatic_ai_repair_enabled,
                 },
             )
 
+        if path == "/api/v2/credentials/default":
+            if method == "GET":
+                return httpx.Response(200, json={"storage_mode": "protected", "credential": self.credential})
+            if method == "PUT":
+                body = json.loads(req.content or b"{}")
+                if not body.get("provider") or not body.get("api_key"):
+                    return httpx.Response(422, json={"detail": "Invalid credential."})
+                return httpx.Response(200, json=self._write_credential(body))
+
+        if method == "PUT" and path in ("/api/v2/settings/automatic-translation", "/api/v2/settings/automatic-ai-repair"):
+            body = json.loads(req.content or b"{}")
+            if not isinstance(body.get("enabled"), bool):
+                return httpx.Response(422, json={"detail": "enabled is required"})
+            field = "automatic_translation_enabled" if path.endswith("automatic-translation") else "automatic_ai_repair_enabled"
+            setattr(self, field, body["enabled"])
+            return httpx.Response(200, json={field: body["enabled"]})
+
+        if method == "PUT" and path == "/api/v2/settings/translation-prompt":
+            prompt = json.loads(req.content or b"{}").get("system_prompt") or ""
+            if not 80 <= len(prompt.strip()) <= 8000:
+                return httpx.Response(422, json={"detail": "Invalid translation prompt length."})
+            self.translation_system_prompt = prompt.strip()
+            return httpx.Response(200, json={"system_prompt": self.translation_system_prompt})
+
+        if method == "POST" and path == "/api/v2/settings/translation-prompt/reset":
+            self.translation_system_prompt = self.default_translation_prompt
+            return httpx.Response(200, json={"system_prompt": self.translation_system_prompt})
+
+        if path == "/api/v2/settings/paper-map-questions":
+            if method == "POST":
+                text = json.loads(req.content or b"{}").get("text") or ""
+                if not 8 <= len(text.strip()) <= 500:
+                    return httpx.Response(422, json={"detail": "Invalid question length."})
+                self.paper_map_questions.append({"key": "user_" + secrets.token_hex(6), "text": text.strip(),
+                                                 "dimension": "custom", "paper_types": [], "user_defined": True})
+            return httpx.Response(201 if method == "POST" else 200, json={"questions": self.paper_map_questions})
+
+        if method == "DELETE" and path.startswith("/api/v2/settings/paper-map-questions/"):
+            key = path.rsplit("/", 1)[-1]
+            if not any(q["key"] == key for q in self.paper_map_questions):
+                return httpx.Response(404, json={"detail": "Question not found."})
+            self.paper_map_questions = [q for q in self.paper_map_questions if q["key"] != key]
+            return httpx.Response(200, json={"questions": self.paper_map_questions})
+
         if method == "GET" and path == "/api/v2/libraries":
             return httpx.Response(200, json={"items": list(self.libraries.values()), "next_cursor": None})
+
+        if method == "POST" and path == "/api/v2/libraries":
+            name = str(json.loads(req.content or b"{}").get("name") or "").strip()
+            if not 1 <= len(name) <= 200:
+                return httpx.Response(422, json={"code": "LIBRARY_NAME_REQUIRED"})
+            lid = "lib-" + secrets.token_hex(6)
+            self.add_library(lid, name)
+            return httpx.Response(201, json=self.libraries[lid], headers={"ETag": '"1"'})
+
+        if path.startswith("/api/v2/libraries/") and len(path.split("/")) == 5:
+            lib = self.libraries.get(path.split("/")[4])
+            if not lib:
+                return httpx.Response(404, json={"code": "LIBRARY_NOT_FOUND"})
+            if method == "PATCH":
+                error = self._check_revision(req, lib)
+                if error is not None:
+                    return error
+                name = str(json.loads(req.content or b"{}").get("name") or "").strip()
+                if not 1 <= len(name) <= 200:
+                    return httpx.Response(422, json={"code": "LIBRARY_NAME_REQUIRED"})
+                lib.update(name=name, revision=lib["revision"] + 1)
+            if method in {"GET", "PATCH"}:
+                return httpx.Response(200, json=lib, headers={"ETag": f'"{lib["revision"]}"'})
+
+        if method == "DELETE" and path.startswith("/api/v2/library-items/"):
+            iid = path.split("/")[4]
+            lid = (qs.get("library_id") or [None])[0]
+            if lid not in self.libraries or not self._item_in_library(iid, lid):
+                return httpx.Response(404, json={"code": "LIBRARY_ITEM_NOT_FOUND"})
+            lib = self.libraries[lid]
+            error = self._check_revision(req, lib)
+            if error is not None:
+                return error
+            self.lib_entries[lid].remove(iid)
+            lib["revision"] += 1
+            self.append_change("library_item", iid, "delete")
+            return httpx.Response(204, headers={"ETag": f'"{lib["revision"]}"'})
 
         if method == "GET" and path.startswith("/api/v2/libraries/") and path.endswith("/items"):
             lib_id = path.split("/")[4]
@@ -329,8 +479,11 @@ class MockAcadeMateServer:
                 return httpx.Response(404, json={"code": "LIBRARY_ITEM_NOT_FOUND"})
             item = self.items[item_id]
             aid = item["arxiv_id"]
-            editions = [it for it in self.items.values() if it["arxiv_id"] == aid]
-            latest = self.latest_arxiv_versions.get(aid, item["arxiv_version"])
+            editions = [{**it, "library_id": lib_id} for it in self.items.values()
+                        if it["arxiv_id"] == aid and self._item_in_library(it["id"], lib_id)]
+            editions.sort(key=lambda it: -int(it["arxiv_version"].lstrip("v")))
+            latest = max(self.latest_arxiv_versions.get(aid, "v0"), editions[0]["arxiv_version"],
+                         key=lambda v: int(v.lstrip("v")))
             return httpx.Response(200, json={"latest_version": latest, "checked_at": self._iso(), "versions": editions})
 
         if method == "GET" and path.startswith("/api/v2/library-items/"):
