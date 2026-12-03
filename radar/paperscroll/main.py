@@ -174,6 +174,11 @@ class ReaderQuestionIn(BaseModel):
 
 class ReaderFollowupIn(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
+    paper_id: str | None = None
+
+
+class ReaderRecompileIn(BaseModel):
+    source: str = Field(default="auto")
 
 
 class ReaderPreferencesIn(BaseModel):
@@ -199,8 +204,6 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
         try:
             security.ensure_master_key()
             db.init()
-            if enable_background:
-                await asyncio.to_thread(bridge.maybe_auto_bind_from_env)
             jobs.start(enable_background=enable_background)
             yield
         finally:
@@ -208,7 +211,7 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
             if acquired_lock:
                 security.release_process_lock()
 
-    application = FastAPI(title="PaperLoom Radar", version="0.2.0", lifespan=lifespan)
+    application = FastAPI(title="PaperLoom", version="2.0.0", lifespan=lifespan)
     application.add_middleware(security.SecurityMiddleware)
 
     @application.exception_handler(RequestValidationError)
@@ -507,73 +510,47 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
     @application.get("/api/img/{pid:path}")
     async def img(pid: str):
         await figures.ensure([pid])
-        data = await figures.image_bytes(pid)
-        if not data:
+        res = await figures.image_payload(pid)
+        if not res:
             raise HTTPException(404)
-        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=604800"})
+        data, media_type = res
+        headers = {"Cache-Control": "private, max-age=604800", "X-Content-Type-Options": "nosniff"}
+        if media_type == "image/svg+xml":
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+        return Response(data, media_type=media_type, headers=headers)
 
-    # ------------------------------------------------------------------ AcadeMate bridge
+    # ------------------------------------------------------------------ Native Reading Engine Coordination
 
     @application.get("/api/bridge/status")
     def bridge_status():
         return bridge.status()
 
-    @application.post("/api/bridge/bind")
-    def bridge_bind(payload: BridgeBindIn):
-        try:
-            return bridge.bind(
-                username=payload.username,
-                password=payload.password,
-                api_origin=payload.api_origin,
-                web_origin=payload.web_origin,
-                ca_bundle=payload.ca_bundle,
-                force_rebind=payload.force_rebind,
-            )
-        except bridge.BridgeError as ex:
-            raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
-
-    @application.post("/api/bridge/unbind")
-    def bridge_unbind(clear_data: bool = False):
-        return bridge.unbind(clear_data=clear_data)
-
     @application.get("/api/bridge/libraries")
     def bridge_libraries():
-        try:
-            return {"items": bridge.list_libraries()}
-        except bridge.BridgeError as ex:
-            raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
+        return {"items": bridge.list_libraries()}
 
     @application.put("/api/bridge/config")
     def bridge_put_config(payload: BridgeConfigIn):
         cfg = config.load()
+        r = cfg["reader"]
         b = cfg["bridge"]
-        if payload.api_origin is not None:
-            new_orig = payload.api_origin.strip().rstrip("/")
-            cur_orig = str(b.get("api_origin") or "").strip().rstrip("/")
-            if bridge.bound_identity() and new_orig != cur_orig:
-                raise HTTPException(
-                    409,
-                    {
-                        "code": "REBIND_REQUIRED_FOR_ORIGIN_CHANGE",
-                        "message": "Unbind or use /api/bridge/bind with force_rebind=true to change api_origin.",
-                    },
-                )
-            b["api_origin"] = new_orig
-        if payload.web_origin is not None:
-            b["web_origin"] = payload.web_origin.strip().rstrip("/")
-        if payload.ca_bundle is not None:
-            b["ca_bundle"] = payload.ca_bundle.strip()
         if payload.library_id is not None:
-            b["library_id"] = payload.library_id.strip()
+            r["default_library_id"] = payload.library_id.strip() or "lib_default"
+            b["library_id"] = r["default_library_id"]
         if payload.selected_library_ids is not None:
             b["selected_library_ids"] = [x.strip() for x in payload.selected_library_ids if x.strip()]
         if payload.auto_prewarm_translation is not None:
+            r["auto_prewarm_translation"] = payload.auto_prewarm_translation
             b["auto_prewarm_translation"] = payload.auto_prewarm_translation
         if payload.auto_prewarm_visual_map is not None:
+            r["auto_prewarm_visual_map"] = payload.auto_prewarm_visual_map
             b["auto_prewarm_visual_map"] = payload.auto_prewarm_visual_map
         if payload.max_prewarm_per_day is not None:
-            b["max_prewarm_per_day"] = max(0, min(100, payload.max_prewarm_per_day))
+            val = max(0, min(100, payload.max_prewarm_per_day))
+            r["max_prewarm_per_day"] = val
+            b["max_prewarm_per_day"] = val
         if payload.version_watch_enabled is not None:
+            r["version_watch_enabled"] = payload.version_watch_enabled
             b["version_watch_enabled"] = payload.version_watch_enabled
         config.save(cfg)
         return bridge.status()
@@ -590,24 +567,20 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
 
     @application.post("/api/bridge/sync")
     def bridge_sync(full_reset: bool = False, check_versions: bool = False):
-        try:
-            res = bridge.run_reset_recovery() if full_reset else bridge.poll_changes_once()
-            ver = bridge.check_version_updates() if check_versions else []
-            return {"sync": res, "version_updates": ver}
-        except bridge.BridgeError as ex:
-            raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
+        ver = bridge.check_version_updates() if check_versions else []
+        return {"sync": {"mode": "native", "ok": True}, "version_updates": ver}
 
     @application.get("/api/bridge/migrations/{source_paper_id}")
     def bridge_migration_preview(source_paper_id: str, target_paper_id: str = Query(...)):
         try:
-            return bridge.annotation_migration_preview(source_paper_id, target_paper_id)
+            return reader.migration_preview(source_paper_id, target_paper_id)
         except bridge.BridgeError as ex:
             raise HTTPException(ex.status_code, {"code": ex.code, "message": str(ex)}) from ex
 
     @application.post("/api/bridge/migrations/{source_paper_id}/copy")
     def bridge_migration_copy(source_paper_id: str, payload: MigrationCopyIn):
         try:
-            return bridge.annotation_migration_copy(
+            return reader.migration_copy(
                 source_paper_id, payload.target_paper_id, payload.source_annotation_ids
             )
         except bridge.BridgeError as ex:
@@ -668,6 +641,15 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
     def reader_upgrade(paper_id: str, payload: ReaderUpgradeIn):
         return _call_reader(reader.upgrade, paper_id, version=payload.version, force=payload.force)
 
+    @application.post("/api/reader/papers/{paper_id}/recompile", status_code=202)
+    def reader_recompile(paper_id: str, payload: ReaderRecompileIn | None = None):
+        p = payload or ReaderRecompileIn()
+        return _call_reader(reader.recompile_paper, paper_id, preferred_source=p.source)
+
+    @application.post("/api/reader/papers/{paper_id}/blocks/{block_id}/recover-figure")
+    def reader_recover_figure(paper_id: str, block_id: str):
+        return _call_reader(reader.recover_figure, paper_id, block_id)
+
     @application.get("/api/reader/papers/{paper_id}/blocks")
     def reader_blocks(paper_id: str, after: str | None = None, limit: int = 100):
         return _call_reader(reader.get_blocks, paper_id, after=after, limit=limit)
@@ -715,7 +697,7 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
 
     @application.post("/api/reader/paper-map-nodes/{node_id}/follow-ups", status_code=202)
     def reader_followup_map_node(node_id: str, payload: ReaderFollowupIn):
-        return _call_reader(reader.followup_map_node, node_id, payload.question)
+        return _call_reader(reader.followup_map_node, node_id, payload.question, paper_id=payload.paper_id)
 
     @application.get("/api/reader/papers/{paper_id}/bibliography")
     def reader_bibliography(paper_id: str):
@@ -756,10 +738,6 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
     def engine_overview():
         return _call_reader(engine.overview)
 
-    @application.post("/api/engine/bootstrap")
-    def engine_bootstrap(payload: engine.BootstrapIn):
-        return _call_reader(engine.bootstrap, payload)
-
     @application.put("/api/engine/ai")
     def engine_ai(payload: engine.AiIn):
         return _call_reader(engine.update_ai, payload)
@@ -770,11 +748,11 @@ def create_app(*, enable_background: bool = True) -> FastAPI:
 
     @application.post("/api/engine/translation-prompt/reset")
     def engine_reset_prompt():
-        return _call_reader(engine.request, "POST", "/api/v2/settings/translation-prompt/reset")
+        return _call_reader(engine.reset_translation_prompt)
 
     @application.post("/api/engine/paper-map-questions", status_code=201)
     def engine_add_question(payload: engine.QuestionIn):
-        return _call_reader(engine.request, "POST", "/api/v2/settings/paper-map-questions", json_body=payload.model_dump())
+        return _call_reader(engine.add_question, payload)
 
     @application.delete("/api/engine/paper-map-questions/{question_key}")
     def engine_delete_question(question_key: str):

@@ -12,6 +12,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icon-192.png">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/vendor/katex/katex.min.css">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -125,10 +126,26 @@
     <button data-sel="highlight">划线</button>
     <button data-sel="comment">批注</button>
     <button data-sel="question">问 AI</button>
+    <button data-sel="copy">复制</button>
   </div>
-  <div id="viewer" class="viewer hidden"><div class="viewer-scroll"><img alt=""></div><div class="viewer-hint">点按放大 · 点空白关闭</div></div>
+  <div id="viewer" class="viewer hidden" role="dialog" aria-modal="true" aria-label="图片放大查看器">
+    <div class="viewer-bar">
+      <span class="viewer-counter" id="viewer-counter"></span>
+      <div class="viewer-acts">
+        <button class="viewer-btn" id="viewer-zoom-btn">缩放</button>
+        <a class="viewer-btn" id="viewer-open-raw" target="_blank" rel="noopener">原图 ↗</a>
+        <button class="viewer-btn" id="viewer-close-btn" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <button class="viewer-nav prev hidden" id="viewer-prev" aria-label="上一张">‹</button>
+    <button class="viewer-nav next hidden" id="viewer-next" aria-label="下一张">›</button>
+    <div class="viewer-scroll"><div class="viewer-stage"><img alt=""></div></div>
+    <div class="viewer-cap hidden" id="viewer-cap"></div>
+    <div class="viewer-hint">点击图片切换缩放 · Esc 关闭</div>
+  </div>
   <div id="toast" class="toast hidden" role="status"></div>
 </div>
+<script src="/vendor/katex/katex.min.js"></script>
 <script src="/vendor/hyphen.js"></script>
 <script src="/vendor/hyphen-en-us.js"></script>
 <script src="/briefing.js"></script>

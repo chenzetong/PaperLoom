@@ -16,8 +16,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
-from paperscroll import arxiv, bridge, config, db, embed, jobs, notify, rank, security
-from tests.mock_academate import MockAcadeMateServer
+from paperscroll import arxiv, bridge, config, db, embed, jobs, notify, rank, reader, security
 
 
 def test_vapid_real_pem_signing_endpoint_dedup_ntfy_json_and_privacy(isolated_env):
@@ -58,10 +57,7 @@ def test_vapid_real_pem_signing_endpoint_dedup_ntfy_json_and_privacy(isolated_en
     )
     assert ep_p1["endpoint_id"] == ep_p2["endpoint_id"]
 
-    # Bind mock AcadeMate + public_origin so ntfy includes signed POST action capability!
-    mock_am = MockAcadeMateServer()
-    bridge.set_transport_override(mock_am.transport())
-    bridge.bind(username="admin", password=mock_am.password, api_origin="https://am.test:9443")
+    # Set public_origin so ntfy includes signed POST action capability for native Deep Read!
     cfg = config.load()
     cfg["public_origin"] = "https://feed.example.com"
     config.save(cfg)
@@ -227,10 +223,9 @@ def test_scheduler_retries_failed_due_slot_and_completes(isolated_env, monkeypat
     assert attempts["n"] == 2
 
 
-def test_telegram_long_polling_enforces_allowed_chat_id(isolated_env):
-    mock_am = MockAcadeMateServer()
-    bridge.set_transport_override(mock_am.transport())
-    bridge.bind(username="admin", password=mock_am.password, api_origin="https://am.test:9443")
+def test_telegram_long_polling_enforces_allowed_chat_id(isolated_env, monkeypatch):
+    monkeypatch.setattr(reader, "_compile_and_prewarm", lambda *a, **kw: None)
+    monkeypatch.setattr("paperscroll.arxiv.hydrate_ids", lambda *a, **kw: None)
 
     answers: list[dict] = []
 

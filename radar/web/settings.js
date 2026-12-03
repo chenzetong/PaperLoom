@@ -420,71 +420,46 @@
       }));
     }
 
-    // ---------------------------------------------------------------- TAB 3: UNIFIED AI & READING ENGINE
+    // ---------------------------------------------------------------- TAB 3: UNIFIED AI & NATIVE READING ENGINE
     function renderEngineTab(pane) {
       const ov = st.overview || { connection: {}, ai: { judge: {} }, libraries: [], paper_map_questions: [] };
       const conn = ov.connection || {};
       const ai = ov.ai || {};
       const judge = ai.judge || {};
-      const es = ai.engine_settings;
-      const ec = ai.engine_credential?.credential;
+      const es = ai.engine_settings || {};
+      const ec = ai.engine_credential?.credential || {};
       const libs = ov.libraries || [];
       const qs = ov.paper_map_questions || [];
-      const bud = conn.prewarm_budget || { used: 0, limit: 5 };
-      const needsBootstrap = !conn.bound && conn.setup && conn.setup.owner_required;
+      const bud = conn.prewarm_budget || { used: 0, limit: 10 };
+      const aiReady = !!(ai.configured ?? es.llm_configured);
 
-      const engineAiBadge = (conn.bound && es)
-        ? (es.llm_configured
-          ? `<span class="pill-badge ready">精读 AI 已激活 · ${esc(es.llm_provider || ec?.provider || "")}</span>`
-          : `<span class="pill-badge tier-s">精读 AI 未就绪</span>`)
-        : "";
+      const aiBadge = aiReady
+        ? `<span class="pill-badge ready">AI 已激活 · ${esc(ec.provider || judge.provider || "")}${ec.model ? " / " + esc(ec.model) : ""}</span>`
+        : `<span class="pill-badge busy">待配置 AI 密钥</span>`;
 
-      const statusBanner = conn.bound
-        ? `<div class="status-box sage" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-            <span><b>精读引擎已就绪</b> · ${conn.reachable ? "在线" : "离线重连中"} · 已精读 ${conn.linked_papers || 0} 篇 · 品味锚点 ${conn.synced_anchors || 0} 条 · 今日预热 ${bud.used}/${bud.limit}</span>
-            <div class="btn-row" style="align-items:center">${engineAiBadge}<button class="btn xs subtle" id="eng-sync">立即同步</button></div>
-          </div>`
-        : needsBootstrap
-          ? `<div class="status-box warm"><b>检测到全新内置精读引擎</b> · 只需在下方完成一次激活，即可自动启用双语编译、理解图与 AI 问答，无需打开任何外部管理页。</div>`
-          : `<div class="status-box warm"><b>精读引擎尚未连接</b> · 请在下方「引擎连接详情」中绑定已有实例，或在 Docker 部署时设置 <code>ACADEMATE_AUTO_PASSWORD</code> 实现自动托管连接。</div>`;
-
-      const engineWarnBanner = ai.engine_status_warning
-        ? `<div class="status-box warm" id="ai-engine-warn"><b>精读 AI 诊断告警：</b>${esc(ai.engine_status_warning)}</div>`
-        : "";
-
-      const bootstrapCard = needsBootstrap ? `
-        <section class="s-card" style="border-top:3px solid var(--red)">
-          <h2>一步激活内置精读引擎</h2>
-          <label>从引擎容器日志或启动输出中粘贴一次性 Bootstrap Token，并设置内部管理员密码（仅用于首次初始化与自动绑定，不落盘）。</label>
-          <div class="s-grid-2">
-            <div><label for="bs-tok">Bootstrap Token</label><input id="bs-tok" type="password" placeholder="粘贴启动引导令牌"></div>
-            <div><label for="bs-pass">设置引擎密码</label><input id="bs-pass" type="password" placeholder="至少 10 位强密码"></div>
-            <div><label for="bs-user">用户名</label><input id="bs-user" value="admin"></div>
-            <div><label for="bs-ws">工作区名称</label><input id="bs-ws" value="PaperLoom"></div>
-          </div>
-          <div class="btn-row"><button class="btn small accent" id="bs-go">激活并自动连接</button></div>
-        </section>` : "";
+      const statusBanner = `
+        <div class="status-box sage" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <span><b>PaperLoom 原生精读引擎运行中</b> · 已精读 ${conn.linked_papers || 0} 篇 · 本地缓存插图 ${conn.cached_figures || 0} 张 · 品味锚点 ${conn.synced_anchors || 0} 条 · 今日预热 ${bud.used}/${bud.limit}</span>
+          <div class="btn-row" style="align-items:center">${aiBadge}<button class="btn xs subtle" id="eng-sync">检查论文新版</button></div>
+        </div>`;
 
       const supportedProviders = (ai.supported_providers && ai.supported_providers.length)
         ? ai.supported_providers
         : ["openai_compatible", "openai", "deepseek", "glm"];
-      const sharedProvider = normalizeProvider(ec?.provider || judge.provider || "openai_compatible", supportedProviders);
-      const sharedBase = ec?.api_base || judge.api_base || "";
-      const sharedModel = ec?.model || judge.model || "";
-      const keyPlaceholder = ec?.configured
-        ? `精读引擎已配置 (…${ec.masked_suffix || "****"}) · 留空保持不变；更换网关/供应商请重填以同步`
-        : judge.has_api_key
-          ? "精排已配置 Key · 填新 Key 可同步至精读引擎"
-          : "输入 API Key";
+      const sharedProvider = normalizeProvider(ec.provider || judge.provider || "openai_compatible", supportedProviders);
+      const sharedBase = ec.api_base || judge.api_base || "";
+      const sharedModel = ec.model || judge.model || "";
+      const keyPlaceholder = aiReady
+        ? `已加密保存 API Key (…${ec.masked_suffix || "****"}) · 留空保持不变`
+        : "输入 API Key（一次配置，同时驱动精读翻译、理解图、AI 问答与每日精选精排）";
 
       pane.innerHTML = `
         <section class="s-card">
-          <h2>统一 AI 模型与精读引擎</h2>
+          <h2>统一 AI 模型配置</h2>
           ${statusBanner}
-          ${engineWarnBanner}
           <div class="s-grid-2">
             <div>
-              <label for="ai-prov">AI 提供商（精读引擎与 AI 精排共同支持）</label>
+              <label for="ai-prov">AI 提供商（全站统一驱动精读与精选精排）</label>
               <select id="ai-prov">
                 ${supportedProviders.map((v) =>
                   `<option value="${esc(v)}" ${sharedProvider === v ? "selected" : ""}>${esc(PROVIDER_LABELS[v] || v)}</option>`
@@ -495,22 +470,18 @@
             <div><label for="ai-base">API Base URL</label><input id="ai-base" value="${esc(sharedBase)}" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"></div>
             <div><label for="ai-key">API Key（留空保留已加密密钥）</label><input id="ai-key" type="password" placeholder="${esc(keyPlaceholder)}"></div>
           </div>
-          <div class="btn-row" style="gap:16px">
-            <label class="chk"><input type="checkbox" id="ai-sync-eng" ${conn.bound ? "checked" : ""}> 同步用于精读（双语翻译 / 理解图 / AI 问答）</label>
-            <label class="chk"><input type="checkbox" id="ai-sync-judge" checked> 同步用于发现每日精选 AI 精排</label>
-          </div>
           <label class="chk"><input type="checkbox" id="j-enabled" ${judge.enabled ? "checked" : ""}> 启用每日 A 级精选二阶段 AI 精排（Taste Judge）</label>
           <label for="j-manifesto">我的科研品味宣言（指导 AI 精选偏爱与过滤规则）</label>
           <textarea id="j-manifesto" rows="3" placeholder="偏爱有开源代码、系统实验扎实、提出新算法洞察的论文；过滤纯综述与无消融实验的刷榜论文。">${esc(judge.manifesto || "")}</textarea>
           <details class="s-details">
-            <summary>精排高级参数（调用上限、局域网信任主机、私人批注边界）</summary>
+            <summary>高级参数（每日调用上限、受信任局域网网关、私人批注边界）</summary>
             <div style="display:flex;flex-direction:column;gap:10px">
               <div class="row">
                 <span>每日上限</span><input id="j-cap" type="number" min="0" max="200" value="${judge.max_daily_calls ?? 30}" style="width:82px"><span>次</span>
                 <span>候选数</span><input id="j-cands" type="number" min="1" max="50" value="${judge.max_candidates ?? 25}" style="width:76px">
               </div>
-              <label for="j-hosts">信任的局域网 LLM 主机（逗号分隔，可选）</label>
-              <input id="j-hosts" value="${esc((judge.trusted_local_hosts || []).join(", "))}" placeholder="host.docker.internal">
+              <label for="j-hosts">信任的局域网 LLM 主机（逗号分隔，用于本地 Ollama / vLLM）</label>
+              <input id="j-hosts" value="${esc((judge.trusted_local_hosts || []).join(", "))}" placeholder="host.docker.internal, 127.0.0.1">
               <label class="chk"><input type="checkbox" id="j-priv" ${judge.allow_private_notes_to_remote_llm ? "checked" : ""}> 允许向远程 LLM 发送私人批注摘要（默认关闭；推荐理由仅站内可见）</label>
             </div>
           </details>
@@ -521,107 +492,68 @@
           <div id="ai-test-out" class="status-box hidden"></div>
         </section>
 
-        ${bootstrapCard}
-
-        ${conn.bound ? `
-          <section class="s-card">
-            <h2>翻译、理解图与预热策略</h2>
-            <div class="btn-row" style="gap:18px">
-              <label class="chk"><input type="checkbox" id="eng-auto-trans" ${es?.automatic_translation_enabled ? "checked" : ""}> 引擎入库后自动翻译</label>
-              <label class="chk"><input type="checkbox" id="eng-auto-repair" ${es?.automatic_ai_repair_enabled ? "checked" : ""}> 自动 AI 修复 LaTeX 排版</label>
-            </div>
-            <label for="eng-prompt">自定义翻译系统提示词（80–8000 字）</label>
-            <textarea id="eng-prompt" rows="4" placeholder="加载自精读引擎…">${esc(es?.translation_system_prompt || "")}</textarea>
-            <div class="btn-row">
-              <button class="btn small" id="eng-save-prompt">保存翻译与修复偏好</button>
-              <button class="btn small subtle" id="eng-reset-prompt">恢复默认提示词</button>
-            </div>
-            <hr style="border:0;border-top:1px dashed var(--rule);margin:4px 0">
-            <div class="btn-row" style="gap:18px">
-              <label class="chk"><input type="checkbox" id="b-pre-trans" ${conn.auto_prewarm_translation !== false ? "checked" : ""}> 送精读时自动预热全文翻译</label>
-              <label class="chk"><input type="checkbox" id="b-pre-map" ${conn.auto_prewarm_visual_map !== false ? "checked" : ""}> 送精读时自动预热理解图</label>
-            </div>
-            <div class="row">
-              <span>每日预热上限</span>
-              <input id="b-cap" type="number" min="0" max="100" value="${conn.max_prewarm_per_day ?? 5}" style="width:82px">
-              <span>篇/天（今日已用 ${bud.used}/${bud.limit}）</span>
-              <button class="btn small subtle" id="b-save-prewarm">保存预热配额</button>
-            </div>
-          </section>
-
-          <section class="s-card">
-            <h2>论文理解图自定义问题库 (${qs.length})</h2>
-            <div class="inline-form">
-              <input id="pmq-new" placeholder="新增你每次精读必问的问题（至少 8 字），如：该方法在真机部署中的延迟瓶颈是什么？">
-              <button class="btn small" id="pmq-add">添加</button>
-            </div>
-            <div class="ep-list">
-              ${qs.map((q) => `
-                <div class="ep-row">
-                  <div><span>${esc(q.text)}</span> <small>${esc(q.dimension || "")}${q.user_defined ? " · 自定义" : " · 内置"}</small></div>
-                  ${q.user_defined ? `<button class="btn xs subtle" data-del-q="${esc(q.key)}">删除</button>` : ""}
-                </div>`).join("") || `<div style="font-size:13px;color:var(--muted)">暂无问题定义</div>`}
-            </div>
-          </section>
-
-          <section class="s-card">
-            <h2>精读文集（文件夹管理）</h2>
-            <div class="inline-form">
-              <input id="lib-new-name" placeholder="新建文集名称（如 VLA / 具身推理）">
-              <button class="btn small" id="lib-create">新建文集</button>
-            </div>
-            <div class="ep-list">
-              ${libs.map((l) => `
-                <div class="ep-row">
-                  <div><b>${esc(l.name)}</b> <small>${l.is_default ? "默认文集" : ""} ${l.id === ov.default_library_id ? "· 当前导入目标" : ""}</small></div>
-                  <div class="btn-row">
-                    ${l.id !== ov.default_library_id ? `<button class="btn xs subtle" data-set-def="${esc(l.id)}">设为默认</button>` : ""}
-                    <button class="btn xs subtle" data-ren-lib="${esc(l.id)}" data-ren-rev="${l.revision}" data-ren-name="${esc(l.name)}">重命名</button>
-                  </div>
-                </div>`).join("") || `<div style="font-size:13px;color:var(--muted)">暂无文集</div>`}
-            </div>
-          </section>` : ""}
-
-        <details class="s-details" ${conn.bound ? "" : "open"}>
-          <summary>高级：精读引擎手动连接详情（常规部署已自动托管）</summary>
-          <div style="display:flex;flex-direction:column;gap:10px">
-            <label for="b-api">引擎内部 API 地址</label>
-            <input id="b-api" value="${esc(conn.api_origin || "")}" placeholder="https://academate:9443 或 https://127.0.0.1:9443">
-            <div class="s-grid-2">
-              <input id="b-user" placeholder="账号（默认 admin）">
-              <input id="b-pass" type="password" placeholder="引擎密码（一次性换取加密会话）">
-            </div>
-            <div class="btn-row">
-              <button class="btn small" id="b-bind">连接 / 重新绑定</button>
-              ${conn.bound ? `<button class="btn small danger" id="b-unbind">断开连接</button>` : ""}
-            </div>
+        <section class="s-card">
+          <h2>翻译、理解图与自动预热策略</h2>
+          <label for="eng-prompt">学术翻译系统提示词（自动保留 $...$ LaTeX 数学公式）</label>
+          <textarea id="eng-prompt" rows="4" placeholder="自定义学术翻译要求…">${esc(es.translation_system_prompt || "")}</textarea>
+          <div class="btn-row">
+            <button class="btn small" id="eng-save-prompt">保存翻译提示词</button>
+            <button class="btn small subtle" id="eng-reset-prompt">恢复默认提示词</button>
           </div>
-        </details>`;
+          <hr style="border:0;border-top:1px dashed var(--rule);margin:4px 0">
+          <div class="btn-row" style="gap:18px">
+            <label class="chk"><input type="checkbox" id="b-pre-trans" ${conn.auto_prewarm_translation !== false ? "checked" : ""}> 导入精读时自动后台翻译全文</label>
+            <label class="chk"><input type="checkbox" id="b-pre-map" ${conn.auto_prewarm_visual_map !== false ? "checked" : ""}> 导入精读时自动生成论文理解图</label>
+          </div>
+          <div class="row">
+            <span>每日自动预热上限</span>
+            <input id="b-cap" type="number" min="0" max="100" value="${conn.max_prewarm_per_day ?? 10}" style="width:82px">
+            <span>篇/天（今日已用 ${bud.used}/${bud.limit}）</span>
+            <button class="btn small subtle" id="b-save-prewarm">保存预热配额</button>
+          </div>
+        </section>
+
+        <section class="s-card">
+          <h2>论文理解图必问问题库 (${qs.length})</h2>
+          <div class="inline-form">
+            <input id="pmq-new" placeholder="新增你每次精读必问的问题（至少 8 字），如：该方法在真机部署中的延迟瓶颈是什么？">
+            <button class="btn small" id="pmq-add">添加</button>
+          </div>
+          <div class="ep-list">
+            ${qs.map((q) => `
+              <div class="ep-row">
+                <div><span>${esc(q.text)}</span> <small>${esc(q.dimension || "")}${q.user_defined ? " · 自定义" : " · 内置"}</small></div>
+                ${q.user_defined ? `<button class="btn xs subtle" data-del-q="${esc(q.key)}">删除</button>` : ""}
+              </div>`).join("") || `<div style="font-size:13px;color:var(--muted)">暂无问题定义</div>`}
+          </div>
+        </section>
+
+        <section class="s-card">
+          <h2>精读文集（文件夹管理）</h2>
+          <div class="inline-form">
+            <input id="lib-new-name" placeholder="新建文集名称（如 VLA / 具身推理）">
+            <button class="btn small" id="lib-create">新建文集</button>
+          </div>
+          <div class="ep-list">
+            ${libs.map((l) => `
+              <div class="ep-row">
+                <div><b>${esc(l.name)}</b> <small>${l.item_count ? `${l.item_count} 篇 · ` : ""}${l.is_default ? "默认文集" : ""}${l.id === ov.default_library_id ? " · 当前导入目标" : ""}</small></div>
+                <div class="btn-row">
+                  ${l.id !== ov.default_library_id ? `<button class="btn xs subtle" data-set-def="${esc(l.id)}">设为默认</button>` : ""}
+                  <button class="btn xs subtle" data-ren-lib="${esc(l.id)}" data-ren-rev="${l.revision}" data-ren-name="${esc(l.name)}">重命名</button>
+                </div>
+              </div>`).join("") || `<div style="font-size:13px;color:var(--muted)">暂无文集</div>`}
+          </div>
+        </section>`;
 
       $("#eng-sync", pane)?.addEventListener("click", async () => {
-        try { await api("/api/bridge/sync?check_versions=true", { method: "POST" }); toast("同步与版本检查完成"); load("engine"); refreshHomePulse(); }
-        catch (err) { toast("同步失败：" + err.message); }
-      });
-
-      $("#bs-go", pane)?.addEventListener("click", async () => {
-        const tok = $("#bs-tok", pane).value.trim(), pwd = $("#bs-pass", pane).value;
-        if (!tok || !pwd) return toast("请填写 Bootstrap Token 和密码");
         try {
-          st.overview = await api("/api/engine/bootstrap", {
-            method: "POST",
-            body: {
-              bootstrap_token: tok,
-              username: $("#bs-user", pane).value.trim() || "admin",
-              display_name: "PaperLoom",
-              password: pwd,
-              workspace_name: $("#bs-ws", pane).value.trim() || "PaperLoom",
-            },
-            timeout: 30000,
-          });
-          toast("内置精读引擎已激活并自动连接！");
+          const r = await api("/api/bridge/sync?check_versions=true", { method: "POST" });
+          const n = (r.version_updates || []).length;
+          toast(n ? `发现 ${n} 篇论文发布新版` : "所有精读论文均已是最新版");
+          load("engine");
           refreshHomePulse();
-          render();
-        } catch (err) { toast("激活失败：" + err.message); }
+        } catch (err) { toast("检查失败：" + err.message); }
       });
 
       $("#ai-save-all", pane)?.addEventListener("click", async () => {
@@ -631,8 +563,8 @@
           provider: $("#ai-prov", pane).value,
           api_base: $("#ai-base", pane).value.trim(),
           model: $("#ai-model", pane).value.trim(),
-          sync_to_engine: $("#ai-sync-eng", pane).checked,
-          sync_to_judge: $("#ai-sync-judge", pane).checked,
+          sync_to_engine: true,
+          sync_to_judge: true,
           judge_enabled: $("#j-enabled", pane).checked,
           judge_manifesto: $("#j-manifesto", pane).value,
           judge_max_daily_calls: +($("#j-cap", pane)?.value || 30),
@@ -643,11 +575,7 @@
         if (keyVal) body.api_key = keyVal;
         try {
           st.overview = await api("/api/engine/ai", { method: "PUT", body, timeout: 25000 });
-          if (st.overview?.ai?.engine_status_warning) {
-            toast("配置已保存，但精读引擎存在告警，请查看上方诊断提示", 4200);
-          } else {
-            toast("统一 AI 配置已保存");
-          }
+          toast("统一 AI 配置已保存，全站立即生效");
           render();
         } catch (err) { toast("保存失败：" + err.message, 4200); }
       });
@@ -667,13 +595,9 @@
         out.textContent = "正在测试 AI 网关连通性…";
         try {
           const r = await api("/api/engine/ai/test", { method: "POST", body, timeout: 25000 });
-          const engOk = !conn.bound || r.engine_llm_configured;
-          out.className = (r.ok && engOk) ? "status-box sage" : "status-box warm";
+          out.className = r.ok ? "status-box sage" : "status-box warm";
           const lat = r.latency_ms ? `（${r.latency_ms} ms）` : "";
-          const engLine = conn.bound
-            ? `<br>精读引擎状态：${r.engine_llm_configured ? `已激活（${esc(r.engine_provider || "—")}）` : "尚未激活（如刚修改配置请先点击「保存统一 AI 配置」，或确认引擎已重建）"}`
-            : "";
-          out.innerHTML = `<b>${r.ok ? "网关连通正常" : "网关连通失败"}</b> · ${esc(r.detail || "")}${lat}<br>模型：${esc(r.model || "—")} · 地址：${esc(r.api_base || "—")}${engLine}`;
+          out.innerHTML = `<b>${r.ok ? "网关连通正常" : "网关连通失败"}</b> · ${esc(r.detail || "")}${lat}<br>模型：${esc(r.model || "—")} · 地址：${esc(r.api_base || "—")}`;
           toast(r.ok ? "AI 网关连通测试通过" : ("连通测试未通过：" + (r.detail || "")), 3200);
         } catch (err) {
           out.className = "status-box warm";
@@ -686,17 +610,12 @@
 
       $("#eng-save-prompt", pane)?.addEventListener("click", async () => {
         const promptVal = $("#eng-prompt", pane).value.trim();
-        if (promptVal && promptVal.length < 80) return toast("翻译系统提示词至少需要 80 个字符");
-        const body = {
-          sync_to_engine: true,
-          sync_to_judge: false,
-          automatic_translation_enabled: $("#eng-auto-trans", pane).checked,
-          automatic_ai_repair_enabled: $("#eng-auto-repair", pane).checked,
-        };
-        if (promptVal.length >= 80) body.translation_system_prompt = promptVal;
+        if (promptVal && promptVal.length < 20) return toast("翻译系统提示词至少需要 20 个字符");
+        const body = { sync_to_engine: true, sync_to_judge: false };
+        if (promptVal.length >= 20) body.translation_system_prompt = promptVal;
         try {
           st.overview = await api("/api/engine/ai", { method: "PUT", body });
-          toast("翻译与排版修复设置已保存");
+          toast("翻译系统提示词已保存");
           render();
         } catch (err) { toast("保存失败：" + err.message); }
       });
@@ -751,28 +670,6 @@
           toast("已重命名"); load("engine");
         } catch (err) { toast("重命名失败：" + err.message); }
       }));
-
-      $("#b-bind", pane)?.addEventListener("click", async () => {
-        const password = $("#b-pass", pane).value;
-        if (!password) return toast("请输入引擎密码");
-        const body = { username: $("#b-user", pane).value.trim() || null, password, api_origin: $("#b-api", pane).value.trim() };
-        try {
-          await api("/api/bridge/bind", { method: "POST", body });
-          toast("精读引擎已连接"); refreshHomePulse(); load("engine");
-        } catch (err) {
-          if (err.status === 409 && err.message === "REBIND_CONFIRMATION_REQUIRED") {
-            if (confirm("切换到不同引擎账号会清空旧账号的本地批注缓存，确认继续吗？")) {
-              await api("/api/bridge/bind", { method: "POST", body: { ...body, force_rebind: true } });
-              toast("已重新连接精读引擎"); refreshHomePulse(); load("engine");
-            }
-          } else toast("连接失败：" + err.message);
-        }
-      });
-      $("#b-unbind", pane)?.addEventListener("click", async () => {
-        const clear = confirm("是否同时清空本地缓存的批注锚点与精读映射？");
-        await api(`/api/bridge/unbind?clear_data=${clear}`, { method: "POST" });
-        toast("已断开精读引擎连接"); refreshHomePulse(); load("engine");
-      });
     }
 
     // ---------------------------------------------------------------- TAB 4: APPEARANCE & SECURITY

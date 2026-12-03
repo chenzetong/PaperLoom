@@ -41,14 +41,23 @@ DEFAULTS: dict = {
         "api_origin": "",
         "web_origin": "",
         "ca_bundle": "",
-        "library_id": "",
-        "selected_library_ids": [],
+        "library_id": "lib_default",
+        "selected_library_ids": ["lib_default"],
         "auto_prewarm_translation": True,
         "auto_prewarm_visual_map": True,
-        "max_prewarm_per_day": 5,
-        "sse_enabled": True,
+        "max_prewarm_per_day": 10,
+        "sse_enabled": False,
         "version_watch_enabled": True,
         "version_watch_concurrency": 2,
+    },
+    "reader": {
+        "default_library_id": "lib_default",
+        "automatic_translation_enabled": True,
+        "auto_prewarm_translation": True,
+        "auto_prewarm_visual_map": True,
+        "max_prewarm_per_day": 10,
+        "version_watch_enabled": True,
+        "translation_system_prompt": "",
     },
     "taste": {
         "enable_abandoned_import_penalty": False,
@@ -115,6 +124,10 @@ def db_path() -> Path:
 
 def fig_dir() -> Path:
     return data_dir() / "figs"
+
+
+def reader_assets_dir() -> Path:
+    return data_dir() / "reader_assets"
 
 
 def model_dir() -> Path:

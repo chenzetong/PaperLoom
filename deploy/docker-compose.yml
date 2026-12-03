@@ -1,4 +1,5 @@
-# PaperLoom: one public origin, with the reading engine on the internal network.
+# PaperLoom 2.0: Unified single-container research discovery, briefing, and native bilingual Deep Read.
+# Zero external reading-engine sidecar required.
 # Optional profiles:
 #   --profile caddy   : reverse proxy with ACME / TLS termination for public/LAN hosts
 #                       (copy Caddyfile.example -> Caddyfile first)
@@ -6,31 +7,6 @@
 name: paperloom
 
 services:
-  academate:
-    build:
-      context: .
-      dockerfile: academate.Dockerfile
-      args:
-        ACADEMATE_BASE_IMAGE: ${ACADEMATE_IMAGE:-academatepaper/server:local}
-    image: paperloom-academate:local
-    container_name: paperloom-academate
-    restart: unless-stopped
-    stop_grace_period: 45s
-    # Optional local engine debugging; normal setup and reading use PaperLoom Settings/Reader.
-    # ports:
-    #   - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_WEB_PORT:-8443}:${ACADEMATE_WEB_PORT:-8443}"
-    #   - "${ACADEMATE_BIND_HOST:-127.0.0.1}:${ACADEMATE_API_PORT:-9443}:${ACADEMATE_API_PORT:-9443}"
-    environment:
-      WEB_PUBLIC_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://academate:8443}"
-      SERVER_HTTPS_API_ORIGIN: "${ACADEMATE_PUBLIC_API_ORIGIN:-https://academate:9443}"
-      SERVER_HTTPS_WEB_ALIASES: "https://academate:${ACADEMATE_WEB_PORT:-8443}"
-      SERVER_HTTPS_API_ALIASES: "https://academate:${ACADEMATE_API_PORT:-9443}"
-      SERVER_HTTPS_ANY_HOST: "${ACADEMATE_HTTPS_ANY_HOST:-false}"
-    volumes:
-      - academate-data:/data
-    networks:
-      - paperloom-net
-
   radar:
     build:
       context: ../radar
@@ -38,8 +14,6 @@ services:
     container_name: paperloom-radar
     restart: unless-stopped
     stop_grace_period: 35s
-    depends_on:
-      - academate
     ports:
       - "${RADAR_BIND_HOST:-127.0.0.1}:${RADAR_PORT:-8765}:${RADAR_PORT:-8765}"
     environment:
@@ -53,18 +27,12 @@ services:
       RADAR_PASSWORD_HASH: "${RADAR_PASSWORD_HASH:?Set RADAR_PASSWORD_HASH in .env (see .env.example)}"
       PAPERLOOM_MASTER_KEY: "${PAPERLOOM_MASTER_KEY:-}"
       TZ: "${TZ:-Asia/Shanghai}"
-      ACADEMATE_API_ORIGIN: "https://academate:${ACADEMATE_API_PORT:-9443}"
-      ACADEMATE_WEB_ORIGIN: "${ACADEMATE_WEB_ORIGIN:-https://academate:8443}"
-      ACADEMATE_CA_BUNDLE: "/academate-data/https/caddy/pki/authorities/local/root.crt"
-      ACADEMATE_AUTO_USERNAME: "${ACADEMATE_AUTO_USERNAME:-admin}"
-      ACADEMATE_AUTO_PASSWORD: "${ACADEMATE_AUTO_PASSWORD:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
       HTTP_PROXY: "${HTTP_PROXY:-}"
-      NO_PROXY: "academate,ntfy,localhost,127.0.0.1,::1"
-      no_proxy: "academate,ntfy,localhost,127.0.0.1,::1"
+      NO_PROXY: "ntfy,localhost,127.0.0.1,::1"
+      no_proxy: "ntfy,localhost,127.0.0.1,::1"
     volumes:
       - radar-data:/data
-      - academate-data:/academate-data:ro
     networks:
       - paperloom-net
 
@@ -75,13 +43,11 @@ services:
     restart: unless-stopped
     depends_on:
       - radar
-      - academate
     ports:
       - "80:80"
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - academate-data:/academate-data:ro
       - caddy-data:/data
       - caddy-config:/config
     networks:
@@ -105,7 +71,6 @@ services:
       - paperloom-net
 
 volumes:
-  academate-data:
   radar-data:
   caddy-data:
   caddy-config:

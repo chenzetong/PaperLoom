@@ -261,6 +261,138 @@ CREATE TABLE IF NOT EXISTS bridge_state (
   v TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Native PaperLoom Deep Read tables (unified, zero external engine) -----------
+
+CREATE TABLE IF NOT EXISTS reader_libraries (
+  library_id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reader_papers (
+  paper_id TEXT PRIMARY KEY,
+  arxiv_id TEXT NOT NULL,
+  arxiv_version TEXT NOT NULL DEFAULT 'v1',
+  source_kind TEXT NOT NULL DEFAULT 'html',  -- 'html' | 'ar5iv' | 'pdf' | 'pending'
+  title TEXT NOT NULL DEFAULT '',
+  abstract TEXT NOT NULL DEFAULT '',
+  authors_json TEXT NOT NULL DEFAULT '[]',
+  processing_stage TEXT NOT NULL DEFAULT 'QUEUED', -- 'QUEUED' | 'COMPILING' | 'READING_READY' | 'FAILED'
+  error_message TEXT,
+  is_favorite INTEGER NOT NULL DEFAULT 0,
+  is_pinned INTEGER NOT NULL DEFAULT 0,
+  reading_status TEXT NOT NULL DEFAULT 'UNREAD',
+  progress REAL,
+  last_block_id TEXT,
+  progress_revision INTEGER NOT NULL DEFAULT 0,
+  progress_observed INTEGER NOT NULL DEFAULT 0,
+  progress_updated_at TEXT,
+  map_ready INTEGER NOT NULL DEFAULT 0,
+  figure_count INTEGER NOT NULL DEFAULT 0,
+  outline_json TEXT NOT NULL DEFAULT '[]',
+  bib_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reader_papers_arxiv ON reader_papers(arxiv_id);
+
+CREATE TABLE IF NOT EXISTS reader_library_items (
+  library_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  PRIMARY KEY (library_id, paper_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reader_lib_items_paper ON reader_library_items(paper_id);
+
+CREATE TABLE IF NOT EXISTS reader_blocks (
+  paper_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  block_id TEXT NOT NULL,
+  block_type TEXT NOT NULL,                  -- 'SECTION' | 'PARAGRAPH' | 'EQUATION' | 'FIGURE' | 'TABLE' | 'THEOREM' | 'ALGORITHM' | 'LIST' | 'CODE' | 'BIBLIOGRAPHY'
+  heading_level INTEGER,
+  display_number TEXT,
+  source_text TEXT NOT NULL DEFAULT '',
+  render_payload_json TEXT NOT NULL DEFAULT '{}',
+  translated_text TEXT,
+  translation_status TEXT NOT NULL DEFAULT 'pending', -- 'pending' | 'running' | 'succeeded' | 'failed' | 'skipped'
+  translation_error TEXT,
+  PRIMARY KEY (paper_id, block_id)
+);
+CREATE INDEX IF NOT EXISTS idx_reader_blocks_seq ON reader_blocks(paper_id, seq);
+
+CREATE TABLE IF NOT EXISTS reader_annotations (
+  annotation_id TEXT PRIMARY KEY,
+  paper_id TEXT NOT NULL,
+  block_id TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT 'SOURCE',     -- 'SOURCE' | 'TRANSLATION'
+  annotation_type TEXT NOT NULL DEFAULT 'HIGHLIGHT', -- 'HIGHLIGHT' | 'COMMENT' | 'QUESTION'
+  is_highlighted INTEGER NOT NULL DEFAULT 1,
+  exact_quote TEXT NOT NULL DEFAULT '',
+  start_offset INTEGER,
+  end_offset INTEGER,
+  body TEXT NOT NULL DEFAULT '',
+  ai_answer TEXT,
+  ai_status TEXT,                            -- NULL | 'pending' | 'running' | 'succeeded' | 'failed'
+  revision INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reader_ann_paper ON reader_annotations(paper_id, created_at);
+
+CREATE TABLE IF NOT EXISTS reader_annotation_comments (
+  comment_id TEXT PRIMARY KEY,
+  annotation_id TEXT NOT NULL,
+  paper_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reader_ann_cmt ON reader_annotation_comments(annotation_id, created_at);
+
+CREATE TABLE IF NOT EXISTS reader_paper_maps (
+  paper_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'NOT_STARTED', -- 'NOT_STARTED' | 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'
+  summary_zh TEXT NOT NULL DEFAULT '',
+  nodes_json TEXT NOT NULL DEFAULT '[]',
+  edges_json TEXT NOT NULL DEFAULT '[]',
+  error_message TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reader_map_questions (
+  question_id TEXT PRIMARY KEY,
+  paper_id TEXT NOT NULL,
+  question_key TEXT NOT NULL,
+  dimension TEXT NOT NULL DEFAULT 'custom',
+  text TEXT NOT NULL,
+  rationale TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL DEFAULT '',
+  evidence_block_ids_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'PENDING',    -- 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reader_map_q_paper ON reader_map_questions(paper_id);
+
+CREATE TABLE IF NOT EXISTS reader_map_followups (
+  followup_id TEXT PRIMARY KEY,
+  paper_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'PENDING',    -- 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED'
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reader_map_fu_node ON reader_map_followups(paper_id, node_id);
+
+CREATE TABLE IF NOT EXISTS reader_custom_questions (
+  question_key TEXT PRIMARY KEY,
+  dimension TEXT NOT NULL DEFAULT 'custom',
+  text TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 _write_lock = threading.RLock()
@@ -358,9 +490,90 @@ def init() -> None:
                     "SELECT ?, id, emb FROM papers WHERE emb IS NOT NULL AND length(emb)=?",
                     (config.DEFAULT_GEN_ID, expected_bytes),
                 )
+
+            # Seed default native reading library & non-destructively migrate any legacy AcadeMate links.
+            stamp = now_iso()
+            con.execute(
+                "INSERT OR IGNORE INTO reader_libraries(library_id, name, is_default, revision, created_at, updated_at) "
+                "VALUES('lib_default', '默认精读文集', 1, 1, ?, ?)",
+                (stamp, stamp),
+            )
+            _migrate_legacy_academate_rows(con, stamp)
             con.commit()
         finally:
             con.close()
+
+
+def _migrate_legacy_academate_rows(con: sqlite3.Connection, stamp: str) -> None:
+    """Non-destructively migrate legacy AcadeMate paper_links & taste_anchors to native PaperLoom storage."""
+    legacy_links = con.execute(
+        "SELECT * FROM paper_links WHERE bound_identity != 'native'"
+    ).fetchall()
+    for row in legacy_links:
+        aid = str(row["arxiv_id"] or "").strip()
+        if not aid:
+            continue
+        ver = str(row["arxiv_version"] or "v1").strip() or "v1"
+        if not ver.startswith("v"):
+            ver = f"v{ver}"
+        pid = f"{aid.replace('/', '__')}{ver}"
+        prow = con.execute("SELECT title, abstract, authors FROM papers WHERE id=?", (aid,)).fetchone()
+        title = (prow["title"] if prow else None) or f"arXiv:{aid}"
+        abstract = (prow["abstract"] if prow else None) or ""
+        authors_json = (prow["authors"] if prow else None) or "[]"
+        con.execute(
+            "INSERT OR IGNORE INTO reader_papers("
+            "paper_id, arxiv_id, arxiv_version, source_kind, title, abstract, authors_json, "
+            "processing_stage, is_favorite, reading_status, progress, progress_revision, "
+            "progress_observed, progress_updated_at, map_ready, created_at, updated_at) "
+            "VALUES(?, ?, ?, 'pending', ?, ?, ?, 'QUEUED', ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                pid, aid, ver, title, abstract, authors_json,
+                int(row["is_favorite"] or 0),
+                row["reading_status"] or "UNREAD",
+                row["progress"],
+                int(row["progress_revision"] or 0),
+                int(row["progress_observed"] or 0),
+                row["progress_updated_at"],
+                row["created_at"] or stamp,
+                stamp,
+            ),
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO reader_library_items(library_id, paper_id, added_at) "
+            "VALUES('lib_default', ?, ?)",
+            (pid, row["created_at"] or stamp),
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO paper_links("
+            "bound_identity, arxiv_id, arxiv_version, academate_paper_id, library_item_id, "
+            "source_origin, processing_stage, reading_status, is_favorite, progress, "
+            "progress_revision, progress_observed, progress_updated_at, user_ann_count, "
+            "user_qa_count, prewarm_authorized, map_ready, bib_synced, created_at, updated_at) "
+            "VALUES('native', ?, ?, ?, ?, 'native', 'QUEUED', ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 0, ?, ?)",
+            (
+                aid, ver, pid, pid,
+                row["reading_status"] or "UNREAD",
+                int(row["is_favorite"] or 0),
+                row["progress"],
+                int(row["progress_revision"] or 0),
+                int(row["progress_observed"] or 0),
+                row["progress_updated_at"],
+                int(row["user_ann_count"] or 0),
+                int(row["user_qa_count"] or 0),
+                row["created_at"] or stamp,
+                stamp,
+            ),
+        )
+        con.execute(
+            "INSERT OR IGNORE INTO paper_link_libraries(bound_identity, library_item_id, library_id) "
+            "VALUES('native', ?, 'lib_default')",
+            (pid,),
+        )
+    con.execute(
+        "UPDATE taste_anchors SET bound_identity='native' "
+        "WHERE bound_identity IS NOT NULL AND bound_identity != 'native'"
+    )
 
 
 @contextmanager

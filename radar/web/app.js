@@ -138,7 +138,7 @@
     pin: null,
     serial: ls.get("serial", 0),
     authMode: "trusted_loopback",
-    bridgeBound: false,
+    bridgeBound: true,
     authed: false,
   };
 
@@ -147,8 +147,68 @@
   $(".sheet-backdrop").addEventListener("click", closeSheet);
 
   const viewer = $("#viewer");
-  function openViewer(src) { if (!src) return; $("img", viewer).src = src; viewer.classList.remove("hidden", "zoom"); }
-  viewer.addEventListener("click", (e) => { if (e.target.tagName === "IMG") viewer.classList.toggle("zoom"); else viewer.classList.add("hidden"); });
+  const viewerState = { items: [], idx: 0 };
+  function renderViewerSlide() {
+    const cur = viewerState.items[viewerState.idx];
+    if (!cur) return;
+    const img = $("img", viewer);
+    img.src = cur.src;
+    img.alt = cur.caption || "Figure";
+    viewer.classList.remove("zoom");
+    const rawLink = $("#viewer-open-raw");
+    if (rawLink) rawLink.href = cur.src;
+    const ctr = $("#viewer-counter");
+    if (ctr) ctr.textContent = viewerState.items.length > 1 ? `${viewerState.idx + 1} / ${viewerState.items.length}` : "高清原图";
+    const cap = $("#viewer-cap");
+    if (cap) {
+      if (cur.caption) { cap.textContent = cur.caption; cap.classList.remove("hidden"); }
+      else cap.classList.add("hidden");
+    }
+    $("#viewer-prev")?.classList.toggle("hidden", viewerState.items.length <= 1);
+    $("#viewer-next")?.classList.toggle("hidden", viewerState.items.length <= 1);
+  }
+  function openViewer(src, opts = {}) {
+    if (!src) return;
+    if (Array.isArray(opts.gallery) && opts.gallery.length) {
+      viewerState.items = opts.gallery;
+      const found = opts.gallery.findIndex((x) => x.src === src);
+      viewerState.idx = found >= 0 ? found : 0;
+    } else {
+      viewerState.items = [{ src, caption: opts.caption || "" }];
+      viewerState.idx = 0;
+    }
+    renderViewerSlide();
+    viewer.classList.remove("hidden", "zoom");
+  }
+  const closeViewer = () => viewer.classList.add("hidden");
+  $("#viewer-close-btn")?.addEventListener("click", closeViewer);
+  $("#viewer-zoom-btn")?.addEventListener("click", (e) => { e.stopPropagation(); viewer.classList.toggle("zoom"); });
+  $("#viewer-prev")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    viewerState.idx = (viewerState.idx - 1 + viewerState.items.length) % viewerState.items.length;
+    renderViewerSlide();
+  });
+  $("#viewer-next")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    viewerState.idx = (viewerState.idx + 1) % viewerState.items.length;
+    renderViewerSlide();
+  });
+  viewer.addEventListener("click", (e) => {
+    if (e.target.closest(".viewer-bar, .viewer-nav, .viewer-cap")) return;
+    if (e.target.tagName === "IMG") viewer.classList.toggle("zoom");
+    else closeViewer();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (viewer.classList.contains("hidden")) return;
+    if (e.key === "Escape") closeViewer();
+    else if (e.key === "ArrowLeft" && viewerState.items.length > 1) {
+      viewerState.idx = (viewerState.idx - 1 + viewerState.items.length) % viewerState.items.length;
+      renderViewerSlide();
+    } else if (e.key === "ArrowRight" && viewerState.items.length > 1) {
+      viewerState.idx = (viewerState.idx + 1) % viewerState.items.length;
+      renderViewerSlide();
+    }
+  });
 
   function setUnreadBadge(n) {
     const val = n > 99 ? "99+" : String(n || 0);
@@ -240,11 +300,7 @@
 
   // ---------------------------------------------------------------- Unified Deep Read opener (used by Feed, Briefing, Library)
   async function openDeepReadById(arxivId, version = null, from = state.view, force = false, readd = false) {
-    if (!state.bridgeBound && !readd) {
-      navigate("/read/" + encodeURIComponent(arxivId), { from });
-      return null;
-    }
-    toast(readd ? "正在重新同步精读包…" : "正在导入并预热精读包…", 2600);
+    toast(readd ? "正在重新解析论文…" : "正在准备原生双语精读室…", 2200);
     try {
       const r = await api(`/api/bridge/send/${encodeURIComponent(arxivId)}`, {
         method: "POST",
@@ -255,13 +311,10 @@
       navigate("/read/" + encodeURIComponent(r.paper_id), { from });
       return r;
     } catch (e) {
-      if (e.status === 409 && e.message === "BUDGET_EXCEEDED") {
+      if (e.status === 409 && (e.code === "BUDGET_EXCEEDED" || e.message === "BUDGET_EXCEEDED")) {
         if (confirm("今日自动预热配额已达上限，仍要强制导入并预热这篇论文吗？")) {
           return openDeepReadById(arxivId, version, from, true, readd);
         }
-      } else if (e.status === 401 || e.message === "NOT_BOUND") {
-        state.bridgeBound = false;
-        navigate("/read/" + encodeURIComponent(arxivId), { from });
       } else toast("进入精读失败：" + e.message);
       return null;
     }
@@ -700,8 +753,8 @@
       <p class="authors-all">${c.authors.map(esc).join(", ")}</p>
       <p class="meta-line">arXiv:${esc(c.id)} · ${esc(c.categories.join(" "))}</p>
       <div class="links">
-        <button class="primary" id="sh-open-deep">${c.academate ? "进入精读工作台 →" : (state.bridgeBound ? "送去精读并打开 →" : "打开阅读视图 →")}</button>
-        ${c.academate ? `<button id="sh-readd-deep">重新同步入库</button>` : ""}
+        <button class="primary" id="sh-open-deep">${c.academate ? "进入精读工作台 →" : "开启双语精读 →"}</button>
+        ${c.academate ? `<button id="sh-readd-deep">重新解析全文</button>` : ""}
         <button data-u="${esc(c.pdf_url)}">PDF</button>
         <button data-u="${esc(c.html_url)}">arXiv HTML</button>
         <button data-u="${esc(c.arxiv_url)}">arXiv</button>

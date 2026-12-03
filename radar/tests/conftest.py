@@ -42,22 +42,14 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.delenv("TRUST_PROXY", raising=False)
     monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
     monkeypatch.delenv("PAPERLOOM_MASTER_KEY", raising=False)
-    for name in ("ACADEMATE_AUTO_USERNAME", "ACADEMATE_AUTO_PASSWORD", "ACADEMATE_API_ORIGIN",
-                 "ACADEMATE_WEB_ORIGIN", "ACADEMATE_CA_BUNDLE"):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TZ", "Asia/Shanghai")
 
     config.refresh_paths()
     security.reset_master_key_cache()
     embed.set_encoder_override(_deterministic_encoder)
     embed.reset_model_cache()
-    bridge.set_transport_override(None)
     bridge.set_digest_callback(notify.enqueue_digest)
     notify.set_test_overrides()
-    bridge._active_paper_hints.clear()
-    bridge._unknown_ann_pending.clear()
-    bridge._last_full_ann_sweep = 0.0
-    bridge._identity_epoch = 0
 
     # Initialize default 32-d generation matching _deterministic_encoder
     db.init()
@@ -69,6 +61,5 @@ def isolated_env(tmp_path, monkeypatch):
 
     jobs.stop()
     security.release_process_lock()
-    bridge.set_transport_override(None)
     notify.set_test_overrides()
     embed.set_encoder_override(None)

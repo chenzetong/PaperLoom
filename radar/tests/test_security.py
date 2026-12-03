@@ -10,8 +10,7 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from fastapi.testclient import TestClient
 
-from paperscroll import bridge, config, db, figures, main, security
-from tests.mock_academate import MockAcadeMateServer
+from paperscroll import bridge, config, db, figures, main, reader, security
 
 
 def test_startup_security_invariants(isolated_env):
@@ -161,17 +160,11 @@ def test_auth_csrf_cors_scoped_tokens_and_hhmm_validation(isolated_env):
             assert anon.get(f"/api/digest/feed.atom?token={raw_tok}").status_code == 401
 
 
-def test_single_use_hmac_action_capability(isolated_env):
-    mock = MockAcadeMateServer()
-    bridge.set_transport_override(mock.transport())
-    bridge.bind(
-        username="admin",
-        password=mock.password,
-        api_origin="https://academate.test:9443",
-        web_origin="https://academate.test:8443",
-    )
+def test_single_use_hmac_action_capability(isolated_env, monkeypatch):
+    monkeypatch.setattr(reader, "_compile_and_prewarm", lambda *a, **kw: None)
+    monkeypatch.setattr("paperscroll.arxiv.hydrate_ids", lambda *a, **kw: None)
     ident = bridge.bound_identity()
-    assert ident is not None
+    assert ident == "native"
 
     app = main.create_app(enable_background=False)
     cap = security.sign_action_capability(bound_identity=ident, op="import", arxiv_id="2611.99999", version="v1")

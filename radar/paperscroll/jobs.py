@@ -113,7 +113,7 @@ def _is_due_today(local_now: datetime, hhmm: str) -> bool:
 
 
 def prune_old_papers(window_days: int, *, now: datetime | None = None) -> int:
-    """Drop papers older than window+2 days EXCEPT ALL interactions (incl. hidden), AcadeMate paper_links, and 30d digests."""
+    """Drop papers older than window+2 days EXCEPT ALL interactions (incl. hidden), native reader papers, and 30d digests."""
     ref = now or datetime.now(UTC)
     cutoff = (ref - timedelta(days=window_days + 2)).isoformat()
     digest_keep = (ref - timedelta(days=30)).isoformat()
@@ -122,6 +122,7 @@ def prune_old_papers(window_days: int, *, now: datetime | None = None) -> int:
             "DELETE FROM papers WHERE published < ? "
             "AND id NOT IN (SELECT id FROM interactions) "
             "AND id NOT IN (SELECT arxiv_id FROM paper_links) "
+            "AND id NOT IN (SELECT arxiv_id FROM reader_papers) "
             "AND id NOT IN (SELECT arxiv_id FROM digest_items WHERE arxiv_id IS NOT NULL AND created_at >= ?)",
             (cutoff, digest_keep),
         )
@@ -232,7 +233,6 @@ def run_scheduler_tick(*, now_utc: datetime | None = None) -> dict:
         if _claim_scheduled_run("version_watch", day_str, now=ref_utc):
             try:
                 bridge.check_version_updates()
-                bridge.check_session_expiry_alert()
                 notify.process_pending_deliveries(now_dt=ref_utc)
                 _finish_scheduled_run("version_watch", day_str, ok=True)
                 ran.append(f"version_watch:{day_str}")
@@ -265,8 +265,6 @@ def start(*, enable_background: bool = True) -> None:
 
     spawn_tracked(lambda: embed.model(), "paperloom-embed-warm")
     spawn_tracked(_scheduler, "paperloom-scheduler")
-    spawn_tracked(lambda: bridge.recover_pending_operations(), "paperloom-bridge-recover")
-    spawn_tracked(lambda: bridge.sse_loop(_stop), "paperloom-bridge-sse")
     spawn_tracked(lambda: notify.delivery_loop(_stop), "paperloom-notify-delivery")
     spawn_tracked(lambda: notify.telegram_poll_loop(_stop), "paperloom-tg-poll")
 

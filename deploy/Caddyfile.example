@@ -1,19 +1,9 @@
-# Single PaperLoom origin: discovery, briefing, reading and settings.
+# Single PaperLoom origin: discovery, briefing, native Deep Read, and unified settings.
 # Copy to Caddyfile, replace the domain, and set RADAR_PUBLIC_ORIGIN and
 # ALLOWED_ORIGINS to https://paperloom.example.com in .env.
-# Run: docker compose --profile caddy up -d --build
+# Run: docker compose --profile caddy up -d --build --remove-orphans
 paperloom.example.com {
     reverse_proxy radar:8765 {
         flush_interval -1
     }
 }
-
-# Optional direct engine debugging only. Normal product use stays on PaperLoom.
-# Update the engine's public origins in .env if enabling separate debug domains.
-# engine-debug.example.com {
-#     reverse_proxy https://academate:8443 {
-#         transport http {
-#             tls_trusted_ca_certs /academate-data/https/caddy/pki/authorities/local/root.crt
-#         }
-#     }
-# }
